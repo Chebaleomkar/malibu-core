@@ -51,6 +51,11 @@ const (
 	routedMaxStreamBytes             = 16 << 20
 	routedMaxStreamBytesCeiling      = 256 << 20
 	routedMaxSSELineBytes            = 1 << 20
+	routedMaxNonStreamLogprobsTokens = 512
+	routedMaxTopLogprobs             = 20
+	routedMaxLogprobsContentEntries  = 4096
+	routedMaxLogprobsBytesLen        = 256
+	routedMaxLogprobsPositiveEpsilon = 1e-3
 	routedMaxContentParts            = 128
 	routedMaxImageURLLen             = 4096
 	routedMaxImagePartsPerRequest    = 100
@@ -1897,20 +1902,39 @@ func buildRoutedRequestPayloadDetailed(
 		logprobsTrue = lp
 	}
 	var hasTopLogprobs bool
+	var topLogprobs int64
 	if rawTLP, ok := rawMap["top_logprobs"]; ok && !bytes.Equal(bytes.TrimSpace(rawTLP), []byte("null")) {
 		trimmed := bytes.TrimSpace(rawTLP)
 		s := string(trimmed)
 		var n int64
-		if strings.HasPrefix(s, "-") || strings.ContainsAny(s, ".eE") || json.Unmarshal(trimmed, &n) != nil || n < 0 || n > 20 {
+		if strings.HasPrefix(s, "-") || strings.ContainsAny(s, ".eE") || json.Unmarshal(trimmed, &n) != nil || n < 0 || n > routedMaxTopLogprobs {
 			return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs must be an integer between 0 and 20"}
 		}
 		hasTopLogprobs = true
+		topLogprobs = n
 	}
 	if hasTopLogprobs && !logprobsTrue {
 		return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs requires logprobs: true"}
 	}
 	if logprobsTrue {
-		return nil, nil, &routedClientRequestError{code: "unsupported_parameter", message: "logprobs is not supported on this model"}
+		if !modelCfg.EffectiveLogprobs() {
+			return nil, nil, &routedClientRequestError{code: "unsupported_parameter", message: "logprobs is not supported on this model"}
+		}
+		if !chat.Stream {
+			capVal, hasCap := explicitMaxOutputTokens(rawMap)
+			// dispatchRoutedChatWithPolicy clamps maxCompletionTokens to min(modelMax, max_tokens, max_completion_tokens),
+			// so checking both explicit capVal and maxCompletionTokens guarantees outbound max_completion_tokens <= 512.
+			if !hasCap || capVal > routedMaxNonStreamLogprobsTokens || maxCompletionTokens <= 0 || maxCompletionTokens > routedMaxNonStreamLogprobsTokens {
+				return nil, nil, &routedClientRequestError{
+					code:    "invalid_request",
+					message: fmt.Sprintf("logprobs require stream: true or max_tokens <= %d", routedMaxNonStreamLogprobsTokens),
+				}
+			}
+		}
+		out["logprobs"] = true
+		if hasTopLogprobs {
+			out["top_logprobs"] = topLogprobs
+		}
 	}
 	nativeCustomAllowed := modelCfg.Tools && modelCfg.EffectiveCustomTools()
 	emulateCustomTools := modelCfg.Tools && !nativeCustomAllowed
@@ -3838,6 +3862,13 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			effectiveMaxTokens = mct
 		}
 	}
+	// Keep logprobs requests off the WS failover path so every exit honors
+	// EffectiveLogprobs, non-stream caps, and strict response sanitization.
+	// Checking rawBody pre-admit is intentionally fail-closed (also covers
+	// allCooled/allBroken exits before buildRoutedRequestPayloadDetailed runs).
+	if allowWSFailover && routedPayloadRequestsLogprobs(rawBody) {
+		allowWSFailover = false
+	}
 	now := s.now().UTC()
 	rawTargets := s.routerBackend.upstreamsFor(modelCfg)
 	// Free access: only the free route's one relay target, outside the
@@ -4148,6 +4179,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return true
 	}
+	allowLogprobs := modelCfg.EffectiveLogprobs() && routedPayloadRequestsLogprobs(upstreamBody)
 	promptBound := routedPromptBound(upstreamBody, modelCfg)
 	promptEst := routedPromptEstimateForClose(upstreamBody, promptBound, modelCfg)
 	if !spillover {
@@ -5085,7 +5117,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 
 	// Seller offers go first (never hedged); failures fall through below.
 	// Auto-routed requests must stay on /_relay/auto and never detour to sellers.
-	if autoCtx == nil && sellerRoute != nil && !admitResp.Offline && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil) {
+	if autoCtx == nil && sellerRoute != nil && !admitResp.Offline && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil, allowLogprobs) {
 		sv, sentThenGone := s.trySellerOffers(r.Context(), upCtx, sellerRoute, sellerAttemptParams{
 			rawBody: rawBody, remoteImageCache: remoteImageCache, chat: chat, modelCfg: modelCfg,
 			maxTokens: effectiveMaxTokens, maxStreamBytes: maxStreamBytes,
@@ -5400,7 +5432,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 			hadAnyAttempt = true
 			ttftCutoff := s.routerBackend.effectiveTTFTCutoff(modelCfg, target, hasRemainingEquiv(i, target), promptBound)
-			probe, probeErr := probeRoutedSSEPreToken(
+			probe, probeErr := probeRoutedSSEPreTokenWithLogprobs(
 				upCtx,
 				attemptResp.Body,
 				ttftCutoff,
@@ -5413,6 +5445,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				maxPreTokenBytes,
 				anthropicSingleChoice,
 				keepThinkingFor(target.upstreamID),
+				allowLogprobs,
 			)
 			if probeErr == nil {
 				if !freeAccess && autoCtx == nil {
@@ -5573,7 +5606,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return true
 		}
-		if allowWSFailover && confirmedZeroClose && !admitResp.UnlimitedApplied && !nonFailoverClientRejected && (earlySSE == nil || !earlySSE.isCommitted()) {
+		if allowWSFailover && !allowLogprobs && confirmedZeroClose && !admitResp.UnlimitedApplied && !nonFailoverClientRejected && (earlySSE == nil || !earlySSE.isCommitted()) {
 			return false
 		}
 		demand.markGatewayFailure(lastHTTPStatus, lastErrCode)
@@ -5626,7 +5659,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service returned an invalid response. Please try again.")
 			return true
 		}
-		cleanBytes, pTok, cachedTok, writeTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONFull(respBytes, chat.Model, gatewayRespID, keepThinkingFor(servedUpstreamID), emulatedCustomTools)
+		cleanBytes, pTok, cachedTok, writeTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONFullWithLogprobs(respBytes, chat.Model, gatewayRespID, keepThinkingFor(servedUpstreamID), allowLogprobs, emulatedCustomTools)
 		observedCacheWriteTok = writeTok
 		if err == nil {
 			if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
@@ -5859,11 +5892,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 			return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, true, nil
 		}
-		return relayRoutedSSEScannerWithCacheWrite(
+		return relayRoutedSSEScannerWithCacheWriteAndLogprobs(
 			r.Context(), streamWriter, keepalive, preTokenRes.scanner, preTokenRes.lr,
 			chat.Model, gatewayRespID, effectiveMaxTokens,
 			pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent,
 			keepThinkingFor(servedUpstreamID),
+			allowLogprobs,
 			preTokenRes.sawReasoningDelta, preTokenRes.sawVisibleDelta, preTokenRes.sawFinishReason,
 			streamFilter, &observedCacheWriteTok,
 		)
@@ -6175,15 +6209,24 @@ func normalizeRoutedCompletionJSON(raw []byte, canonicalModel, gatewayRespID str
 }
 
 func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool) ([]byte, int64, int64, int64, int64, bool, bool, error) {
-	return normalizeRoutedCompletionJSONWithCustomTools(raw, canonicalModel, gatewayRespID, keepStructuredThinking, nil)
+	return normalizeRoutedCompletionJSONDetailedWithLogprobs(raw, canonicalModel, gatewayRespID, keepStructuredThinking, false)
+}
+
+func normalizeRoutedCompletionJSONDetailedWithLogprobs(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking, allowLogprobs bool) ([]byte, int64, int64, int64, int64, bool, bool, error) {
+	encoded, pTok, cachedTok, _, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONFullWithLogprobs(raw, canonicalModel, gatewayRespID, keepStructuredThinking, allowLogprobs, nil)
+	return encoded, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err
 }
 
 func normalizeRoutedCompletionJSONWithCustomTools(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool, emulatedCustomTools map[string]bool) ([]byte, int64, int64, int64, int64, bool, bool, error) {
-	encoded, pTok, cachedTok, _, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONFull(raw, canonicalModel, gatewayRespID, keepStructuredThinking, emulatedCustomTools)
+	encoded, pTok, cachedTok, _, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONFullWithLogprobs(raw, canonicalModel, gatewayRespID, keepStructuredThinking, false, emulatedCustomTools)
 	return encoded, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err
 }
 
 func normalizeRoutedCompletionJSONFull(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool, emulatedCustomTools map[string]bool) ([]byte, int64, int64, int64, int64, int64, bool, bool, error) {
+	return normalizeRoutedCompletionJSONFullWithLogprobs(raw, canonicalModel, gatewayRespID, keepStructuredThinking, false, emulatedCustomTools)
+}
+
+func normalizeRoutedCompletionJSONFullWithLogprobs(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking, allowLogprobs bool, emulatedCustomTools map[string]bool) ([]byte, int64, int64, int64, int64, int64, bool, bool, error) {
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
 		return nil, 0, 0, 0, 0, 0, false, false, err
@@ -6191,7 +6234,7 @@ func normalizeRoutedCompletionJSONFull(raw []byte, canonicalModel, gatewayRespID
 	if hasNonNullJSON(src, "error") {
 		return nil, 0, 0, 0, 0, 0, false, false, errRoutedUpstreamErrorPayload
 	}
-	choices, hasContent, _, _, err := rebuildAllowlistedChoicesWithMeta(src["choices"], false, keepStructuredThinking)
+	choices, hasContent, _, _, err := rebuildAllowlistedChoicesWithMeta(src["choices"], false, keepStructuredThinking, allowLogprobs)
 	if err != nil {
 		return nil, 0, 0, 0, 0, 0, false, false, err
 	}
@@ -6340,6 +6383,30 @@ func relayRoutedSSEScannerWithCacheWrite(
 	streamFilter *routedCustomToolStreamFilter,
 	cacheWriteTok *int64,
 ) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
+	return relayRoutedSSEScannerWithCacheWriteAndLogprobs(
+		ctx, w, flusher, scanner, lr, canonicalModel, gatewayRespID, maxOutputTokens,
+		promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent,
+		keepStructuredThinking, false, sawReasoningDelta, sawVisibleDelta, sawFinishReason,
+		streamFilter, cacheWriteTok,
+	)
+}
+
+func relayRoutedSSEScannerWithCacheWriteAndLogprobs(
+	ctx context.Context,
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	scanner *streamLineReader,
+	lr *io.LimitedReader,
+	canonicalModel, gatewayRespID string,
+	maxOutputTokens int64,
+	promptTok, cachedPromptTok, visualTok, compTok int64,
+	sawUsage, relayedContent bool,
+	keepStructuredThinking bool,
+	allowLogprobs bool,
+	sawReasoningDelta, sawVisibleDelta, sawFinishReason bool,
+	streamFilter *routedCustomToolStreamFilter,
+	cacheWriteTok *int64,
+) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
 	if scanner == nil || lr == nil {
 		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedPreTokenEOF
 	}
@@ -6374,12 +6441,14 @@ func relayRoutedSSEScannerWithCacheWrite(
 		return nil
 	}
 	var dataLines []string
+	var pendingEventBytes int
 	flushEvent := func() (done bool, flushErr error) {
 		if len(dataLines) == 0 {
 			return false, nil
 		}
 		payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
 		dataLines = dataLines[:0]
+		pendingEventBytes = 0
 		if payload == "" {
 			return false, nil
 		}
@@ -6390,7 +6459,7 @@ func relayRoutedSSEScannerWithCacheWrite(
 			cleanEOF = true
 			return true, nil
 		}
-		meta, parseErr := normalizeRoutedSSEChunkWithState([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking, sawReasoningDelta, sawVisibleDelta, sawFinishReason)
+		meta, parseErr := normalizeRoutedSSEChunkWithStateAndLogprobs([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking, allowLogprobs, sawReasoningDelta, sawVisibleDelta, sawFinishReason)
 		if parseErr != nil {
 			return false, parseErr
 		}
@@ -6490,6 +6559,12 @@ func relayRoutedSSEScannerWithCacheWrite(
 		if strings.HasPrefix(line, "data:") {
 			val := strings.TrimPrefix(line, "data:")
 			val = strings.TrimPrefix(val, " ")
+			// Match the 1 MiB single-line cap across multi-line data: events.
+			// (probeRoutedSSEPreTokenWithLogprobs already enforces maxBufferedBytes, default 128 KiB.)
+			pendingEventBytes += len(val) + 1
+			if pendingEventBytes > routedMaxSSELineBytes {
+				return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
+			}
 			dataLines = append(dataLines, val)
 		}
 		if readErr == io.EOF {
@@ -6534,6 +6609,10 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 }
 
 func normalizeRoutedSSEChunkWithState(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking, priorReasoning, priorVisible, priorFinish bool) (routedSSEChunkMeta, error) {
+	return normalizeRoutedSSEChunkWithStateAndLogprobs(raw, canonicalModel, gatewayRespID, keepStructuredThinking, false, priorReasoning, priorVisible, priorFinish)
+}
+
+func normalizeRoutedSSEChunkWithStateAndLogprobs(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking, allowLogprobs, priorReasoning, priorVisible, priorFinish bool) (routedSSEChunkMeta, error) {
 	var meta routedSSEChunkMeta
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
@@ -6543,7 +6622,7 @@ func normalizeRoutedSSEChunkWithState(raw []byte, canonicalModel, gatewayRespID 
 		meta.errStatus = sseErrorStatusCode(src["error"])
 		return meta, nil
 	}
-	choices, hasContent, finishReason, hasToolCalls, err := rebuildAllowlistedChoicesWithMeta(src["choices"], true, keepStructuredThinking)
+	choices, hasContent, finishReason, hasToolCalls, err := rebuildAllowlistedChoicesWithMeta(src["choices"], true, keepStructuredThinking, allowLogprobs)
 	if err != nil {
 		return meta, err
 	}
@@ -6616,11 +6695,11 @@ func choicesReasoningVisibility(choices []map[string]any, msgKey string) (hasRea
 }
 
 func rebuildAllowlistedChoices(raw json.RawMessage, streaming bool) ([]map[string]any, bool, error) {
-	choices, hasContent, _, _, err := rebuildAllowlistedChoicesWithMeta(raw, streaming, false)
+	choices, hasContent, _, _, err := rebuildAllowlistedChoicesWithMeta(raw, streaming, false, false)
 	return choices, hasContent, err
 }
 
-func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming, keepStructuredThinking bool) ([]map[string]any, bool, string, bool, error) {
+func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming, keepStructuredThinking, allowLogprobs bool) ([]map[string]any, bool, string, bool, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		if !streaming {
@@ -6709,9 +6788,188 @@ func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming, keepStruc
 			}
 			choice[msgKey] = cleanMsg
 		}
+		if allowLogprobs {
+			if lpRaw, ok := item["logprobs"]; ok && !bytes.Equal(bytes.TrimSpace(lpRaw), []byte("null")) {
+				if cleanLP := scrubAllowlistedLogprobs(lpRaw); cleanLP != nil {
+					choice["logprobs"] = cleanLP
+				}
+			}
+		}
 		out = append(out, choice)
 	}
 	return out, hasContent, firstFinishReason, hasToolCalls, nil
+}
+
+// explicitMaxOutputTokens returns the minimum positive integer cap explicitly
+// provided in max_tokens or max_completion_tokens. If either present non-null
+// field is invalid or non-positive, it returns (0, false) to fail closed.
+func explicitMaxOutputTokens(rawMap map[string]json.RawMessage) (int64, bool) {
+	var minCap int64
+	found := false
+	for _, key := range []string{"max_tokens", "max_completion_tokens"} {
+		raw, ok := rawMap[key]
+		if !ok {
+			continue
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			continue
+		}
+		s := string(trimmed)
+		var n int64
+		if strings.HasPrefix(s, "-") || strings.ContainsAny(s, ".eE") || json.Unmarshal(trimmed, &n) != nil || n < 1 {
+			return 0, false
+		}
+		if !found || n < minCap {
+			minCap = n
+			found = true
+		}
+	}
+	return minCap, found
+}
+
+// routedPayloadRequestsLogprobs reports whether the validated outbound upstream
+// payload requested logprobs: true.
+func routedPayloadRequestsLogprobs(payload []byte) bool {
+	var req struct {
+		Logprobs bool `json:"logprobs"`
+	}
+	return json.Unmarshal(payload, &req) == nil && req.Logprobs
+}
+
+type rawLogprobEntry struct {
+	Token       *string         `json:"token"`
+	Logprob     *float64        `json:"logprob"`
+	Bytes       json.RawMessage `json:"bytes"`
+	TopLogprobs json.RawMessage `json:"top_logprobs"`
+}
+
+// scrubAllowlistedLogprobs rebuilds choice.logprobs strictly from the OpenAI
+// chat content allowlist using a streaming decoder so oversized upstream arrays
+// never trigger unbounded pre-cap allocations. Malformed entries are dropped
+// and content/top_logprobs arrays are bounded at routedMaxLogprobsContentEntries
+// / routedMaxTopLogprobs.
+func scrubAllowlistedLogprobs(raw json.RawMessage) map[string]any {
+	var obj struct {
+		Content json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(obj.Content)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('[') {
+		return nil
+	}
+	content := make([]map[string]any, 0)
+	sawAny := false
+	for count := 0; dec.More() && count < routedMaxLogprobsContentEntries; count++ {
+		sawAny = true
+		var rawItem json.RawMessage
+		if err := dec.Decode(&rawItem); err != nil {
+			return nil
+		}
+		if entry := scrubAllowlistedLogprobEntry(rawItem, true); entry != nil {
+			content = append(content, entry)
+		}
+	}
+	if sawAny && len(content) == 0 {
+		return nil
+	}
+	return map[string]any{"content": content}
+}
+
+func scrubAllowlistedLogprobEntry(raw json.RawMessage, allowTop bool) map[string]any {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		return nil
+	}
+	var entry rawLogprobEntry
+	if err := json.Unmarshal(trimmed, &entry); err != nil {
+		return nil
+	}
+	if entry.Token == nil || entry.Logprob == nil {
+		return nil
+	}
+	lp := *entry.Logprob
+	if math.IsNaN(lp) || math.IsInf(lp, 0) || lp > routedMaxLogprobsPositiveEpsilon {
+		return nil
+	}
+	out := map[string]any{
+		"token":   *entry.Token,
+		"logprob": lp,
+	}
+	if len(entry.Bytes) > 0 {
+		bTrim := bytes.TrimSpace(entry.Bytes)
+		if bytes.Equal(bTrim, []byte("null")) {
+			out["bytes"] = nil
+		} else if bs, ok := decodeAllowlistedLogprobBytes(bTrim); ok {
+			out["bytes"] = bs
+		}
+	}
+	if allowTop && len(entry.TopLogprobs) > 0 {
+		tTrim := bytes.TrimSpace(entry.TopLogprobs)
+		if len(tTrim) > 0 && !bytes.Equal(tTrim, []byte("null")) {
+			dec := json.NewDecoder(bytes.NewReader(tTrim))
+			tok, err := dec.Token()
+			if err == nil && tok == json.Delim('[') {
+				tops := make([]map[string]any, 0)
+				validTops := true
+				for count := 0; dec.More() && count < routedMaxTopLogprobs; count++ {
+					var rawTop json.RawMessage
+					if err := dec.Decode(&rawTop); err != nil {
+						validTops = false
+						break
+					}
+					if te := scrubAllowlistedLogprobEntry(rawTop, false); te != nil {
+						tops = append(tops, te)
+					}
+				}
+				if validTops {
+					out["top_logprobs"] = tops
+				}
+			}
+		}
+	}
+	return out
+}
+
+func decodeAllowlistedLogprobBytes(raw []byte) ([]int, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('[') {
+		return nil, false
+	}
+	bs := make([]int, 0)
+	for dec.More() {
+		if len(bs) >= routedMaxLogprobsBytesLen {
+			return nil, false
+		}
+		elem, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		num, ok := elem.(json.Number)
+		if !ok {
+			return nil, false
+		}
+		s := num.String()
+		b, err := strconv.ParseUint(s, 10, 8)
+		if err != nil {
+			return nil, false
+		}
+		bs = append(bs, int(b))
+	}
+	end, err := dec.Token()
+	if err != nil || end != json.Delim(']') {
+		return nil, false
+	}
+	return bs, true
 }
 
 func scrubAllowlistedThinkingBlocks(raw json.RawMessage) []map[string]any {
