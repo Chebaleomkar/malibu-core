@@ -6,6 +6,7 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -13,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import { DEFAULT_MALIBU_ORIGIN } from "./key-manager.js";
 
@@ -90,7 +91,11 @@ export function ensurePrivateDir(dir: string): void {
 export function writeFileAtomic(path: string, data: string | Uint8Array, mode: number): void {
   let target = path;
   try {
-    if (lstatSync(path).isSymbolicLink()) target = realpathSync(path);
+    if (lstatSync(path).isSymbolicLink()) {
+      // Follow the link even when its target does not exist yet (dangling).
+      target = existsSync(path) ? realpathSync(path) : resolve(dirname(path), readlinkSync(path));
+      mkdirSync(dirname(target), { recursive: true });
+    }
   } catch {
     target = path; // does not exist yet
   }
@@ -256,8 +261,10 @@ export async function deviceLogin(opts: DeviceLoginOptions, io: LoginIO): Promis
   }
   io.stdout("Waiting for approval (Ctrl+C to cancel)...\n");
 
-  let interval = Math.max(1, Number.isFinite(s.interval) && s.interval ? s.interval : 5);
-  const expiresIn = Number.isFinite(s.expires_in) && s.expires_in > 0 ? s.expires_in : 600;
+  // Clamp server-supplied timing so a bad reply cannot stall the loop.
+  const clampInterval = (v: number) => Math.min(60, Math.max(1, v));
+  let interval = clampInterval(Number.isFinite(s.interval) && s.interval ? s.interval : 5);
+  const expiresIn = Number.isFinite(s.expires_in) && s.expires_in > 0 ? Math.min(s.expires_in, 1800) : 600;
   const deadline = now() + expiresIn * 1000;
   while (now() < deadline) {
     await sleep(interval * 1000);
@@ -275,12 +282,12 @@ export async function deviceLogin(opts: DeviceLoginOptions, io: LoginIO): Promis
       return key;
     }
     const code = typeof poll.json.error === "string" ? poll.json.error : "";
-    if (typeof poll.json.interval === "number" && poll.json.interval > 0) interval = poll.json.interval;
+    if (typeof poll.json.interval === "number" && poll.json.interval > 0) interval = clampInterval(poll.json.interval);
     switch (code) {
       case "authorization_pending":
         break;
       case "slow_down":
-        interval += 5;
+        interval = clampInterval(interval + 5);
         break;
       case "access_denied":
         throw new Error("the sign-in was denied");

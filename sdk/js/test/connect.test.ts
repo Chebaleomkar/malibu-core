@@ -392,6 +392,15 @@ describe("malibu connect options", () => {
     assert.equal(read(victim), "keep me");
   });
 
+  it("uses one key everywhere when MALIBU_API_KEY differs from the saved file", async () => {
+    const { home, env } = setup();
+    const r = await connect({ ...env, MALIBU_API_KEY: "mp_other_env_key_987654" }, ["opencode"]);
+    assert.equal(r.code, 0);
+    assert.match(r.io.text(), /differs from the key saved/);
+    const c = JSON.parse(read(join(home, ".config", "opencode", "opencode.json")));
+    assert.equal(c.provider.malibu.options.apiKey, "{env:MALIBU_API_KEY}");
+  });
+
   it("honours CLAUDE_CONFIG_DIR, CODEX_HOME and HERMES_HOME", async () => {
     const { home, env } = setup();
     const e = { ...env, CLAUDE_CONFIG_DIR: join(home, "cc"), CODEX_HOME: join(home, "cx"), HERMES_HOME: join(home, "hm") };

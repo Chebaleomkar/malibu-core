@@ -20,7 +20,7 @@ export type Harness = (typeof HARNESSES)[number];
 
 /** Layer 2 auto-routing preset; the gateway picks a concrete model per request. */
 export const DEFAULT_MODEL = "auto";
-/** Used with --tee when no --model is given. */
+/** Used with --tee when no --model is given (catalog/models/deepseek/deepseek-v4.1-flash-1214-uncensored-tee.toml, trust_tier "tee"). */
 export const DEFAULT_TEE_MODEL = "deepseek-v4.1-flash-1214-uncensored-tee";
 export const PROXY_ORIGIN = `http://127.0.0.1:${DEFAULT_PROXY_PORT}`;
 /** Claude Code needs some auth token; with --tee the local proxy replaces it with the saved key. */
@@ -623,6 +623,13 @@ export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO
     return 1;
   }
 
+  const fileKey = readText(keyPath)?.trim();
+  if (env.MALIBU_API_KEY?.trim() && fileKey && fileKey !== key) {
+    io.stderr(
+      `Warning: MALIBU_API_KEY differs from the key saved in ${keyPath}; using MALIBU_API_KEY. Run "malibu login --force" to save it, so every harness uses the same key.\n`,
+    );
+  }
+
   let state: ConnectState | undefined;
   try {
     state = loadState(env, harness);
@@ -655,7 +662,9 @@ export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO
       tee: parsed.tee,
       key,
       keyPath,
-      keyFileExists: existsSync(keyPath),
+      // Reference the key file only when it holds the key being used, so every
+      // harness authenticates with the same key.
+      keyFileExists: readText(keyPath)?.trim() === key,
       base,
     });
   } catch (err) {
