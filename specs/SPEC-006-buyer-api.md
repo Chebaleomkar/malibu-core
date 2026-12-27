@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.206 (2026-12-27, relay video buyer reference and start-frame pixel cap)
+**Version:** 0.9.207 (2026-12-27, explicit `expires_at: null` in `/v1/models` `free_access`)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.207 (2026-12-27, Related: MalibuAI/malibu-core#648, #649):** §5.3 (superseding v0.9.205 regarding `expires_at` omission): `GET /v1/models` `free_access` always emits `expires_at` (`string` RFC 3339 UTC when a rotation end is scheduled, or explicit `null` when open-ended) so clients can distinguish open-ended entries from legacy API responses where `expires_at` is absent. `starts_at` remains optional and omitted when unset. `expires_at` stays advisory metadata (no hard routing cutoff), supporting a 24-hour overlap window when rotating `-free` IDs. No JSON schema in `schemas/` models the `GET /v1/models` `free_access` object.
 
 **Change log v0.9.206 (2026-12-27):** `SPEC-006-R033` item 13: the gateway sends a keyed, non-reversible per-account reference, `X-Malibu-Buyer-Ref`, on the upstream video create to configured relay video upstreams, so the upstream can apply per-account limits without learning the account id. Relay bases come from `router_backend.video_relay_base_urls` (or `MALIBU_RELAY_BASE_URLS`) and match a model's base exactly. Without a valid secret (`router_backend.video_buyer_ref_secret` or `MALIBU_RELAY_BUYER_REF_SECRET`, at least 32 bytes), start frames to relay models are refused with `503` `video_start_frame_unavailable`; text-to-video is unaffected. New optional `video_models[].buyer_ref` makes that a startup error instead. Item 2a: a start frame's width and height are capped by `router_backend.video_input_reference_max_dimension` (default 4096, 256 to 8192), read from the image header (`400` past it), and a frame whose structure could be read at two sizes (several JPEG SOFs, a JPEG segment whose length does not match its contents, a second PNG IHDR, a second WebP image chunk or a `VP8X` canvas that differs from its image) is refused; an animated PNG or WebP is refused as not a still image. Only the validated image is stored and served (bytes after a JPEG's EOI or a PNG's IEND are cut off). `gateway-roll.sh` checks that the gateway env files carry the same relay buyer reference secret and bases (`--peer-env` for `deploy-prod` and `deploy-standby`).
 
@@ -2271,6 +2273,8 @@ later enabled, a sticky-path `conv:` key MAY still reach more than one provider
 over a conversation's life (cross-provider linkability). That residual remains
 tracked; it is not opened by auto-prefix keys, which travel
 `X-MacProvider-Internal-Conv-Cache` and do not pin routing.
+
+**(v0.9.207 — `free_access` rotation metadata on listed `-free` models.)** For each active configured `-free` model returned by `GET /v1/models` (non-demo callers only), the gateway MUST include a `free_access` object carrying `min_tier`, `requires`, `paid_alternative`, and `expires_at`. `expires_at` MUST always be present: an RFC 3339 UTC timestamp string (second precision) when a rotation end is configured in `router_backend.free_access.models[].expires_at`, or explicit JSON `null` when unset (open-ended), so clients can distinguish open-ended entries from legacy responses where the key is absent. `starts_at` is optional: when configured it MUST be emitted as an RFC 3339 UTC timestamp string (second precision), and when unset it MUST be omitted. Both timestamps are advisory metadata only; listing, routing, admission, and refusals are unchanged before `starts_at` or after `expires_at`, supporting a 24-hour overlap window when rotating `-free` IDs.
 
 ### 5.3.2 `GET /v1/openrouter/models`
 
