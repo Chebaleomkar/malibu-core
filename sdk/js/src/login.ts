@@ -1,5 +1,17 @@
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -67,14 +79,23 @@ export function ensurePrivateDir(dir: string): void {
   if (process.platform !== "win32") chmodSync(dir, 0o700);
 }
 
-/** Writes `data` to `path` atomically (temp file + rename) with `mode`. */
+/**
+ * Writes `data` to `path` atomically (temp file + rename) with `mode`. A
+ * symlinked `path` (for example a dotfile-managed settings file) is written
+ * through to its target, so the link survives.
+ */
 export function writeFileAtomic(path: string, data: string | Uint8Array, mode: number): void {
-  const tmp = `${path}.malibu-tmp-${process.pid}`;
-  rmSync(tmp, { force: true });
+  let target = path;
+  try {
+    if (lstatSync(path).isSymbolicLink()) target = realpathSync(path);
+  } catch {
+    target = path; // does not exist yet
+  }
+  const tmp = `${target}.malibu-tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   writeFileSync(tmp, data, { mode, flag: "wx" });
   if (process.platform !== "win32") chmodSync(tmp, mode);
   try {
-    renameSync(tmp, path);
+    renameSync(tmp, target);
   } catch (err) {
     rmSync(tmp, { force: true });
     throw err;
@@ -121,11 +142,19 @@ export function resolveOrigin(flag: string | undefined, env: Record<string, stri
 }
 
 function defaultOpenUrl(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  // Only open plain https links; the link is printed either way.
+  if (parsed.protocol !== "https:" || /["\s^&|<>]/.test(url)) return false;
   const cmd =
     process.platform === "darwin"
       ? { file: "open", args: [url] }
       : process.platform === "win32"
-        ? { file: "cmd", args: ["/c", "start", "", url] }
+        ? { file: "rundll32", args: ["url.dll,FileProtocolHandler", url] }
         : { file: "xdg-open", args: [url] };
   try {
     const child = spawn(cmd.file, cmd.args, { stdio: "ignore", detached: true });

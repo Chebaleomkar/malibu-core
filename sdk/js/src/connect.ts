@@ -131,6 +131,11 @@ function parseConnectArgs(args: readonly string[], allowOptions: boolean): Parse
   return out;
 }
 
+/** POSIX single-quotes a path for a copy-paste shell command when it needs it. */
+function shellQuote(path: string): string {
+  return /^[A-Za-z0-9_./~+-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\''`)}'`;
+}
+
 function homeOf(env: Record<string, string | undefined>): string {
   return env.HOME && env.HOME !== "" ? env.HOME : homedir();
 }
@@ -363,7 +368,7 @@ function planCodex(ctx: PlanContext): Plan {
     `name = "Malibu"`,
     `base_url = ${JSON.stringify(`${ctx.origin}/v1`)}`,
     `env_key = "MALIBU_API_KEY"`,
-    `env_key_instructions = ${JSON.stringify(`export MALIBU_API_KEY="$(cat ${ctx.keyPath})"`)}`,
+    `env_key_instructions = ${JSON.stringify(`export MALIBU_API_KEY="$(cat ${shellQuote(ctx.keyPath)})"`)}`,
     `wire_api = "responses"`,
     `${BLOCK_END} provider`,
   ];
@@ -371,7 +376,7 @@ function planCodex(ctx: PlanContext): Plan {
   const notes: string[] = [];
   if (!ctx.env.MALIBU_API_KEY) {
     notes.push(
-      `Codex reads the key from MALIBU_API_KEY. Add this line to your shell startup file (~/.zshrc or ~/.bashrc) and open a new terminal:\n  export MALIBU_API_KEY="$(cat ${ctx.keyPath} 2>/dev/null)"`,
+      `Codex reads the key from MALIBU_API_KEY. Add this line to your shell startup file (~/.zshrc or ~/.bashrc) and open a new terminal:\n  export MALIBU_API_KEY="$(cat ${shellQuote(ctx.keyPath)} 2>/dev/null)"`,
     );
   }
   notes.push("Run: codex");
@@ -484,7 +489,7 @@ function planHermes(ctx: PlanContext): Plan {
 }
 
 function cursorSteps(origin: string, model: string, keyPath: string): string {
-  const copy = process.platform === "darwin" ? `pbcopy < ${keyPath}` : `cat ${keyPath}`;
+  const copy = process.platform === "darwin" ? `pbcopy < ${shellQuote(keyPath)}` : `cat ${shellQuote(keyPath)}`;
   return [
     "Cursor keeps its model settings in an internal database, so connect does not edit them.",
     "Enter these by hand in Cursor > Settings > Models:",
@@ -745,7 +750,9 @@ export async function runMalibuDisconnectCli(args: readonly string[], io: Connec
         ensurePrivateDir(backupDir);
         const keep = join(backupDir, `${harness}-${basename(f.path)}-${ts}.before-disconnect`);
         writeFileAtomic(keep, readFileSync(f.path), 0o600);
-        lines.push(`  ${f.path} changed after connect; your current version is saved as ${keep}`);
+        lines.push(
+          `  ${f.path} changed after connect; your current version is saved as ${keep} (mode 0600; it may contain your Malibu key, so delete it when you no longer need it)`,
+        );
       }
       if (f.existed) {
         const bytes = readFileSync(f.backup!);

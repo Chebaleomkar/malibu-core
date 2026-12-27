@@ -351,6 +351,23 @@ describe("malibu connect options", () => {
     assert.equal(read(envPath), "A=1\n");
   });
 
+  it("writes through a symlinked config and keeps the link on disconnect", async () => {
+    if (!isPosix) return;
+    const { home, env } = setup();
+    const { symlinkSync, lstatSync } = await import("node:fs");
+    const real = join(home, "dotfiles", "opencode.json");
+    put(real, '{"theme":"a"}');
+    const link = join(home, ".config", "opencode", "opencode.json");
+    mkdirSync(dirname(link), { recursive: true });
+    symlinkSync(real, link);
+    assert.equal((await connect(env, ["opencode"])).code, 0);
+    assert.ok(lstatSync(link).isSymbolicLink());
+    assert.equal(JSON.parse(read(real)).model, "malibu/auto");
+    assert.equal((await disconnect(env, "opencode")).code, 0);
+    assert.ok(lstatSync(link).isSymbolicLink());
+    assert.equal(read(real), '{"theme":"a"}');
+  });
+
   it("honours CLAUDE_CONFIG_DIR, CODEX_HOME and HERMES_HOME", async () => {
     const { home, env } = setup();
     const e = { ...env, CLAUDE_CONFIG_DIR: join(home, "cc"), CODEX_HOME: join(home, "cx"), HERMES_HOME: join(home, "hm") };
