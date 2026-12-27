@@ -55,7 +55,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 	fs.StringVar(&expectedMROwnerConfig, "expected-mrownerconfig", "", "optional 96-hex Intel TDX MROWNERCONFIG to pin (requires a DCAP-verified quote)")
 	fs.StringVar(&expectedAppID, "expected-app-id", "", "optional 40-hex (lowercase) dstack app-id to pin, read from the replayed RTMR3 event log (requires a DCAP-verified quote)")
 	fs.StringVar(&expectedKeyProviderID, "expected-key-provider-id", "", "optional lowercase-hex KMS key-provider id to pin, read from the replayed RTMR3 event log (requires a DCAP-verified quote)")
-	fs.BoolVar(&requireAppIdentity, "require-app-identity", false, "require Malibu app identity: replay the event log and pin MRTD, RTMR0-2, app-id and key-provider id. Any of those pins not given defaults to the Malibu production reference value (sdk/reference/malibu-tee-reference.json). Does not pin the release (RTMR3 / compose_hash)")
+	fs.BoolVar(&requireAppIdentity, "require-app-identity", false, "require Malibu app identity: replay the event log and pin MRTD, RTMR0-2 (any image tuple listed in sdk/reference/malibu-tee-reference.json), app-id and key-provider id. Explicit pin flags are enforced strictly alongside the reference values. Does not pin the release (RTMR3 / compose_hash)")
 	fs.BoolVar(&requireQuoteSig, "require-quote-signature", true, "when a quote is checked (attested bundle, --require-attested, or a quote present), require Intel DCAP verification: quote signature, Intel TD QE identity, PCK chain to the pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, no reserved TD-under-debug attribute bits, Intel-signed TDX module). false records DCAP failures (including TD policy failures) as advisory and the result is at best PARTIAL")
 	fs.BoolVar(&requireAttested, "require-attested", true, "require a valid hardware TDX quote committing to report_data")
 	fs.BoolVar(&requireRAMOnly, "require-ram-only", true, "require ram_only_key=true")
@@ -123,30 +123,15 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		return exitUsage
 	}
 	var callerPins []string
+	var expectedImages []tee.ImagePin
 	if requireAppIdentity {
 		preset := tee.MalibuAppIdentityOptions()
-		// Pins the caller set to something other than the Malibu reference:
-		// app identity is then pinned to the caller's values, which the output says.
-		for _, p := range []struct{ flagName, val, ref string }{
-			{"--expected-mrtd", expectedMRTD, preset.ExpectedMRTD},
-			{"--expected-rtmr0", expectedRTMR[0], preset.ExpectedRTMR[0]},
-			{"--expected-rtmr1", expectedRTMR[1], preset.ExpectedRTMR[1]},
-			{"--expected-rtmr2", expectedRTMR[2], preset.ExpectedRTMR[2]},
-			{"--expected-app-id", expectedAppID, preset.ExpectedAppID},
-			{"--expected-key-provider-id", expectedKeyProviderID, preset.ExpectedKeyProviderID},
-		} {
-			if v := strings.ToLower(tee.TrimASCII(p.val)); v != "" && v != p.ref {
-				callerPins = append(callerPins, p.flagName)
-			}
-		}
+		expectedImages = preset.ExpectedImages
+		callerPins = computeAppIdentityCallerPins(preset, expectedMRTD, expectedRTMR, expectedAppID, expectedKeyProviderID)
 		fill := func(dst *string, v string) {
 			if tee.TrimASCII(*dst) == "" {
 				*dst = v
 			}
-		}
-		fill(&expectedMRTD, preset.ExpectedMRTD)
-		for i := 0; i < 3; i++ {
-			fill(&expectedRTMR[i], preset.ExpectedRTMR[i])
 		}
 		fill(&expectedAppID, preset.ExpectedAppID)
 		fill(&expectedKeyProviderID, preset.ExpectedKeyProviderID)
@@ -164,6 +149,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		ExpectedBinaryProofHash: expectedProof,
 		ExpectedMRTD:            expectedMRTD,
 		ExpectedRTMR:            expectedRTMR,
+		ExpectedImages:          expectedImages,
 		ExpectedMRConfigID:      expectedMRConfigID,
 		ExpectedMROwner:         expectedMROwner,
 		ExpectedMROwnerConfig:   expectedMROwnerConfig,
@@ -224,7 +210,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 				fmt.Fprintf(stdout, "  key_provider_id: %s\n", res.KeyProviderID)
 			}
 			if len(res.AppIdentityCallerPins) > 0 {
-				fmt.Fprintf(stdout, "  NOTE: app identity pinned to caller-supplied values, not Malibu's reference (%s)\n", strings.Join(res.AppIdentityCallerPins, ", "))
+				fmt.Fprintf(stdout, "  NOTE: caller-supplied app-identity flags differ from Malibu's reference (%s); image flags are enforced strictly alongside the reference tuples\n", strings.Join(res.AppIdentityCallerPins, ", "))
 			}
 			if res.QuoteSignatureVerified {
 				fmt.Fprintf(stdout, "  note: Intel DCAP quote, TD Quoting Enclave identity, PCK chain to pinned Intel SGX Root CA, and %s verified\n", tdPolicyText)
@@ -269,6 +255,83 @@ const tdPolicyText = "TD policy (non-debug, non-migratable, no reserved TD-under
 // teeNow is the verification time (zero means time.Now()); tests override it
 // to check committed real quotes after their certificates expire.
 var teeNow = func() time.Time { return time.Time{} }
+
+// computeAppIdentityCallerPins records caller-supplied flags that differ from
+// Malibu's reference. Image flags are matched against whole reference tuples
+// (so a cross-tuple combination is flagged even if each value appears in a
+// different tuple), while strict-AND verification itself always runs in tee.
+func computeAppIdentityCallerPins(preset tee.VerifyOptions, expectedMRTD string, expectedRTMR [4]string, expectedAppID, expectedKeyProviderID string) []string {
+	var callerPins []string
+	imgFlags := []struct{ flagName, val string }{
+		{"--expected-mrtd", strings.ToLower(tee.TrimASCII(expectedMRTD))},
+		{"--expected-rtmr0", strings.ToLower(tee.TrimASCII(expectedRTMR[0]))},
+		{"--expected-rtmr1", strings.ToLower(tee.TrimASCII(expectedRTMR[1]))},
+		{"--expected-rtmr2", strings.ToLower(tee.TrimASCII(expectedRTMR[2]))},
+	}
+	refField := func(img tee.ImagePin, field string) string {
+		switch field {
+		case "--expected-mrtd":
+			return img.MRTD
+		case "--expected-rtmr0":
+			return img.RTMR0
+		case "--expected-rtmr1":
+			return img.RTMR1
+		case "--expected-rtmr2":
+			return img.RTMR2
+		}
+		return ""
+	}
+	var suppliedImgFlags []struct{ flagName, val string }
+	for _, p := range imgFlags {
+		if p.val != "" {
+			suppliedImgFlags = append(suppliedImgFlags, p)
+		}
+	}
+	if len(suppliedImgFlags) > 0 {
+		tupleMatchesAll := false
+		for _, img := range preset.ExpectedImages {
+			ok := true
+			for _, p := range suppliedImgFlags {
+				if p.val != refField(img, p.flagName) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				tupleMatchesAll = true
+				break
+			}
+		}
+		if !tupleMatchesAll {
+			for _, p := range suppliedImgFlags {
+				inAny := false
+				for _, img := range preset.ExpectedImages {
+					if p.val == refField(img, p.flagName) {
+						inAny = true
+						break
+					}
+				}
+				if !inAny {
+					callerPins = append(callerPins, p.flagName)
+				}
+			}
+			if len(callerPins) == 0 {
+				for _, p := range suppliedImgFlags {
+					callerPins = append(callerPins, p.flagName)
+				}
+			}
+		}
+	}
+	for _, p := range []struct{ flagName, val, ref string }{
+		{"--expected-app-id", expectedAppID, preset.ExpectedAppID},
+		{"--expected-key-provider-id", expectedKeyProviderID, preset.ExpectedKeyProviderID},
+	} {
+		if v := strings.ToLower(tee.TrimASCII(p.val)); v != "" && v != p.ref {
+			callerPins = append(callerPins, p.flagName)
+		}
+	}
+	return callerPins
+}
 
 // isLowerHexLen: lowercase hex of exactly n characters, or (n < 0) non-empty
 // lowercase hex of even length.

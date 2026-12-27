@@ -208,7 +208,7 @@ func TestRunTEEAppIdentityFlags(t *testing.T) {
 		t.Fatalf("default run (exit %d): %s", code, out)
 	}
 
-	// Explicit pins override the preset.
+	// Explicit app-id / key-provider flags override the preset; image flags are enforced strictly alongside the reference tuples.
 	if code, out = run("--require-app-identity", "--expected-app-id", strings.Repeat("ab", 20)); code != exitInvalid || !strings.Contains(out, "app-id does not match") {
 		t.Fatalf("wrong --expected-app-id exit = %d: %s", code, out)
 	}
@@ -225,8 +225,16 @@ func TestRunTEEAppIdentityFlags(t *testing.T) {
 	if code, out = run("--require-app-identity", "--expected-app-id", tee.MalibuAppID, "--expected-mrtd", strings.ToUpper(tee.MalibuImageMRTD)); code != exitPartial || strings.Contains(out, "NOTE:") {
 		t.Fatalf("reference-equal explicit pins (exit %d): %s", code, out)
 	}
+	// Pinning to a different reference image's RTMR0 (tdx.medium) rejects the tdx.small bundle (strict AND).
+	if code, out = run("--require-app-identity", "--expected-rtmr0", tee.MalibuImageRTMR0Medium); code != exitInvalid || strings.Contains(out, "NOTE:") {
+		t.Fatalf("tdx.medium --expected-rtmr0 on tdx.small bundle (exit %d): %s", code, out)
+	}
+	// Pinning explicitly to tdx.small's RTMR0 passes on the tdx.small bundle.
+	if code, out = run("--require-app-identity", "--expected-rtmr0", tee.MalibuImageRTMR0); code != exitPartial || strings.Contains(out, "NOTE:") {
+		t.Fatalf("tdx.small --expected-rtmr0 on tdx.small bundle (exit %d): %s", code, out)
+	}
 	code, out = run("--require-app-identity", "--expected-app-id", strings.Repeat("ab", 20), "--expected-rtmr1", strings.Repeat("00", 48))
-	if code != exitInvalid || !strings.Contains(out, "NOTE: app identity pinned to caller-supplied values, not Malibu's reference (--expected-rtmr1, --expected-app-id)") {
+	if code != exitInvalid || !strings.Contains(out, "NOTE: caller-supplied app-identity flags differ from Malibu's reference (--expected-rtmr1, --expected-app-id); image flags are enforced strictly alongside the reference tuples") {
 		t.Fatalf("caller-supplied pins text (exit %d): %s", code, out)
 	}
 	code, out = run("--require-app-identity", "--expected-key-provider-id", "abcd", "--json")
@@ -258,5 +266,39 @@ func TestRunTEEAppIdentityFlags(t *testing.T) {
 		if code, out := run(args...); code != exitUsage {
 			t.Fatalf("%v exit = %d, want %d: %s", args, code, exitUsage, out)
 		}
+	}
+}
+
+func TestComputeAppIdentityCallerPinsWholeTuple(t *testing.T) {
+	imgA := tee.ImagePin{MRTD: strings.Repeat("11", 48), RTMR0: strings.Repeat("22", 48), RTMR1: tee.MalibuImageRTMR1, RTMR2: tee.MalibuImageRTMR2}
+	imgB := tee.ImagePin{MRTD: strings.Repeat("33", 48), RTMR0: strings.Repeat("44", 48), RTMR1: tee.MalibuImageRTMR1, RTMR2: tee.MalibuImageRTMR2}
+	preset := tee.VerifyOptions{
+		ExpectedImages:        []tee.ImagePin{imgA, imgB},
+		ExpectedAppID:         tee.MalibuAppID,
+		ExpectedKeyProviderID: tee.MalibuKeyProviderID,
+	}
+	cases := []struct {
+		name  string
+		mrtd  string
+		rtmr0 string
+		want  []string
+	}{
+		{"matches_single_tuple_a", imgA.MRTD, imgA.RTMR0, nil},
+		{"matches_single_tuple_b", imgB.MRTD, imgB.RTMR0, nil},
+		{"hybrid_across_tuples_flags_all_supplied", imgA.MRTD, imgB.RTMR0, []string{"--expected-mrtd", "--expected-rtmr0"}},
+		{"unknown_field_flags_only_unknown", strings.Repeat("99", 48), imgA.RTMR0, []string{"--expected-mrtd"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := computeAppIdentityCallerPins(preset, tc.mrtd, [4]string{tc.rtmr0}, "", "")
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("got %v, want %v", got, tc.want)
+				}
+			}
+		})
 	}
 }

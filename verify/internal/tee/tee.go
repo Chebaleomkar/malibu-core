@@ -69,6 +69,16 @@ type AttestationBundle struct {
 	EventLog             string `json:"event_log,omitempty"`
 }
 
+// ImagePin is a complete 4-register Intel TDX firmware/OS image tuple
+// (MRTD, RTMR0-2). All four fields must be 96-hex strings and match the same
+// DCAP-verified quote simultaneously.
+type ImagePin struct {
+	MRTD  string `json:"mrtd"`
+	RTMR0 string `json:"rtmr0"`
+	RTMR1 string `json:"rtmr1"`
+	RTMR2 string `json:"rtmr2"`
+}
+
 // VerifyOptions controls fail-closed policy checks during TEE attestation verification.
 type VerifyOptions struct {
 	ExpectedConfinementHash string
@@ -78,6 +88,12 @@ type VerifyOptions struct {
 	// are only satisfied by measurements from a DCAP-verified quote.
 	ExpectedMRTD string
 	ExpectedRTMR [4]string
+	// ExpectedImages pins a set of complete 4-register image tuples
+	// (MRTD, RTMR0-2). Nil means unset; a non-nil empty slice or any malformed
+	// entry fails closed. A quote satisfies ExpectedImages only when a single
+	// entry matches all four registers simultaneously. When combined with
+	// ExpectedMRTD or ExpectedRTMR[0:3], both must pass (strict AND).
+	ExpectedImages []ImagePin
 	// ExpectedMRConfigID / ExpectedMROwner / ExpectedMROwnerConfig pin the
 	// 48-byte TD configuration fields the same way.
 	ExpectedMRConfigID    string
@@ -165,9 +181,10 @@ type Result struct {
 	KeyProviderID string `json:"key_provider_id,omitempty"`
 	// AppIdentityCallerPins lists the app-identity pin flags (for example
 	// "--expected-app-id") whose caller-supplied value differs from the Malibu
-	// reference value. Set only by the CLI under --require-app-identity: when
-	// non-empty, app identity was pinned to the caller's values, not Malibu's
-	// reference.
+	// reference value. Set only by the CLI under --require-app-identity.
+	// Image flags (--expected-mrtd, --expected-rtmr0..2) are enforced strictly
+	// alongside the reference tuples; --expected-app-id and
+	// --expected-key-provider-id override the reference defaults.
 	AppIdentityCallerPins []string      `json:"app_identity_caller_pins,omitempty"`
 	Limitations           []string      `json:"limitations,omitempty"`
 	Checks                []CheckResult `json:"checks"`
