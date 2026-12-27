@@ -831,9 +831,12 @@ export async function runMalibuDisconnectCli(args: readonly string[], io: Connec
       }
       // Drop each file from the record as soon as it is restored, so a retry
       // after a failure part-way never touches it again.
-      if (f.backup) rmSync(f.backup, { force: true });
+      // Record first, then delete the backup, so an interruption in between
+      // never leaves a state that points at a deleted backup.
       remaining = remaining.filter((x) => x.path !== f.path);
       if (remaining.length > 0) saveState(env, { ...state, files: remaining });
+      else rmSync(statePath(env, harness), { force: true });
+      if (f.backup) rmSync(f.backup, { force: true });
     }
     rmSync(statePath(env, harness), { force: true });
   } catch (err) {

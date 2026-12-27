@@ -32,7 +32,7 @@ describe("malibu login", () => {
     const calls: { url: string; body: unknown; redirect?: RequestRedirect }[] = [];
     const polls = [
       jsonResponse(400, { error: "authorization_pending", interval: 5 }),
-      jsonResponse(400, { error: "slow_down", interval: 5 }),
+      jsonResponse(400, { error: { code: "slow_down", message: "slow down" }, interval: 5 }),
       jsonResponse(200, { access_token: KEY, api_key: KEY, token_type: "Bearer", key_id: "k1", client_name: LOGIN_CLIENT_NAME }),
     ];
     const fetchMock = (async (url: string | URL, init?: RequestInit) => {

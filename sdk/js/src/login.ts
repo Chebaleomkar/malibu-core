@@ -281,7 +281,15 @@ export async function deviceLogin(opts: DeviceLoginOptions, io: LoginIO): Promis
       }
       return key;
     }
-    const code = typeof poll.json.error === "string" ? poll.json.error : "";
+    // RFC 8628 errors are a flat string ({"error":"authorization_pending"});
+    // accept the gateway's nested {"error":{"code":...}} shape too.
+    const err = poll.json.error;
+    const code =
+      typeof err === "string"
+        ? err
+        : err && typeof err === "object" && typeof (err as Record<string, unknown>).code === "string"
+          ? ((err as Record<string, unknown>).code as string)
+          : "";
     if (typeof poll.json.interval === "number" && poll.json.interval > 0) interval = clampInterval(poll.json.interval);
     switch (code) {
       case "authorization_pending":
