@@ -200,6 +200,23 @@ interface ConnectState {
   files: StateFile[];
 }
 
+/** The config files each harness may touch. */
+function harnessFiles(env: Record<string, string | undefined>, harness: Harness): string[] {
+  const p = harnessPaths(env);
+  switch (harness) {
+    case "claude-code":
+      return [p.claudeSettings];
+    case "codex":
+      return [p.codexConfig];
+    case "opencode":
+      return [p.opencodeConfig];
+    case "hermes":
+      return [p.hermesEnv, p.hermesConfig];
+    default:
+      return [];
+  }
+}
+
 function connectDir(env: Record<string, string | undefined>): string {
   return join(malibuConfigDir(env), "connect");
 }
@@ -213,7 +230,27 @@ function loadState(env: Record<string, string | undefined>, harness: Harness): C
   if (raw === undefined) return undefined;
   try {
     const parsed = JSON.parse(raw) as ConnectState;
-    if (parsed && parsed.version === 1 && Array.isArray(parsed.files)) return parsed;
+    // Only ever restore or delete this harness's own config files, from
+    // backups inside our backup directory.
+    const allowed = new Set(harnessFiles(env, harness));
+    const backupDir = join(connectDir(env), "backups");
+    const valid =
+      parsed &&
+      parsed.version === 1 &&
+      parsed.harness === harness &&
+      Array.isArray(parsed.files) &&
+      parsed.files.every(
+        (f) =>
+          f &&
+          typeof f.path === "string" &&
+          allowed.has(f.path) &&
+          typeof f.existed === "boolean" &&
+          typeof f.writtenSha256 === "string" &&
+          (f.backup === undefined || (typeof f.backup === "string" && dirname(f.backup) === backupDir)) &&
+          (!f.existed || f.backup !== undefined) &&
+          (f.mode === undefined || (Number.isInteger(f.mode) && f.mode >= 0 && f.mode <= 0o7777)),
+      );
+    if (valid) return parsed;
   } catch {
     // fall through
   }
@@ -461,6 +498,8 @@ function planHermes(ctx: PlanContext): Plan {
   const envText = stripBlocks(ctx.base(paths.hermesEnv) ?? "").replace(/\n+$/, "");
   const envBlock = [
     `${BLOCK_START} (managed by "malibu connect hermes"; undo with "malibu disconnect hermes")`,
+    // Unquoted is safe only because readKey admits [A-Za-z0-9_.-] keys
+    // (validApiKeyShape); the connect tests pin a newline key being refused.
     `MALIBU_API_KEY=${ctx.key}`,
     `MALIBU_BASE_URL=${baseURL}`,
     BLOCK_END,
@@ -521,6 +560,10 @@ function readKey(env: Record<string, string | undefined>): string | undefined {
 }
 
 /** Harnesses with a connect record, for logout's warning. */
+export function connectBackupDir(env: Record<string, string | undefined>): string {
+  return join(connectDir(env), "backups");
+}
+
 export function connectedHarnesses(env: Record<string, string | undefined>): Harness[] {
   return HARNESSES.filter((h) => h !== "cursor" && existsSync(statePath(env, h)));
 }

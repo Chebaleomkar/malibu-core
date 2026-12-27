@@ -368,6 +368,21 @@ describe("malibu connect options", () => {
     assert.equal(read(real), '{"theme":"a"}');
   });
 
+  it("refuses a state file that names paths outside the harness config", async () => {
+    const { home, env } = setup();
+    assert.equal((await connect(env, ["opencode"])).code, 0);
+    const victim = join(home, "important.txt");
+    put(victim, "keep me");
+    const sp = join(home, ".config", "malibu", "connect", "opencode.json");
+    const st = JSON.parse(read(sp));
+    st.files.push({ path: victim, existed: false, writtenSha256: "" });
+    writeFileSync(sp, JSON.stringify(st));
+    const d = await disconnect(env, "opencode");
+    assert.equal(d.code, 1);
+    assert.match(d.io.text(), /not a valid connect state/);
+    assert.equal(read(victim), "keep me");
+  });
+
   it("honours CLAUDE_CONFIG_DIR, CODEX_HOME and HERMES_HOME", async () => {
     const { home, env } = setup();
     const e = { ...env, CLAUDE_CONFIG_DIR: join(home, "cc"), CODEX_HOME: join(home, "cx"), HERMES_HOME: join(home, "hm") };

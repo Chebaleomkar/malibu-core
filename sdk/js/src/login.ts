@@ -20,6 +20,8 @@ import { DEFAULT_MALIBU_ORIGIN } from "./key-manager.js";
 /** client_name sent to POST /v1/auth/device/start; the key is listed under it in Console. */
 export const LOGIN_CLIENT_NAME = "malibu-cli";
 export const CONSOLE_KEYS_URL = "https://malibu.tech/console/keys";
+/** Per-request timeout for the device-flow calls, so a stalled request cannot hang login. */
+const DEVICE_REQUEST_TIMEOUT_MS = 20_000;
 
 export interface LoginIO {
   readonly stdout: (text: string) => void;
@@ -190,6 +192,7 @@ async function postJSON(
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(DEVICE_REQUEST_TIMEOUT_MS),
     // Never follow a redirect: the device code and the key stay on this host.
     redirect: "error",
   });
@@ -345,7 +348,7 @@ export async function runMalibuLoginCli(args: readonly string[], io: LoginIO): P
   }
   const env = io.env ?? {};
   const path = malibuApiKeyPath(env);
-  const saved = existsSync(path) ? (readFileSafe(path) ?? "").trim() : undefined;
+  const saved = isRegularFile(path) ? (readFileSafe(path) ?? "").trim() : undefined;
   if (saved !== undefined && validApiKeyShape(saved) && !parsed.force) {
     io.stdout(`Already signed in: a key is saved in ${path}.\nRun "malibu login --force" to replace it, or "malibu logout" first.\n`);
     return 0;
@@ -381,6 +384,14 @@ export async function runMalibuLoginCli(args: readonly string[], io: LoginIO): P
   return 0;
 }
 
+function isRegularFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function readFileSafe(path: string): string | undefined {
   try {
     return readFileSync(path, "utf8");
@@ -391,7 +402,7 @@ function readFileSafe(path: string): string | undefined {
 
 export async function runMalibuLogoutCli(
   args: readonly string[],
-  io: LoginIO & { readonly connected?: readonly string[] },
+  io: LoginIO & { readonly connected?: readonly string[]; readonly backupDir?: string },
 ): Promise<number> {
   if (args.includes("-h") || args.includes("--help")) {
     io.stdout(LOGIN_USAGE);
@@ -403,12 +414,7 @@ export async function runMalibuLogoutCli(
   }
   const env = io.env ?? {};
   const path = malibuApiKeyPath(env);
-  let existed = false;
-  try {
-    existed = statSync(path).isFile();
-  } catch {
-    existed = false;
-  }
+  const existed = isRegularFile(path);
   if (!existed) {
     io.stdout(`No key saved in ${path}.\n`);
     return 0;
@@ -418,7 +424,11 @@ export async function runMalibuLogoutCli(
   io.stdout(
     `Deleted ${path}. The key itself still works until you revoke it at ${CONSOLE_KEYS_URL}\n` +
       (connected.length > 0
-        ? `Still connected: ${connected.join(", ")}. They keep their settings and stop working once the key is revoked or the file is gone (opencode and codex read it). Undo with: malibu disconnect <harness>\n`
+        ? `Still connected: ${connected.join(", ")}. They keep their settings and stop working once the key is revoked or the file is gone (opencode and codex read it). Undo with: malibu disconnect <harness>\n` +
+          "claude-code and hermes configs hold a copy of the key until you disconnect them.\n"
+        : "") +
+      (io.backupDir && existsSync(io.backupDir)
+        ? `Backups in ${io.backupDir} may also hold the key; disconnect removes them (keep or delete any *.before-disconnect copies yourself).\n`
         : ""),
   );
   return 0;
