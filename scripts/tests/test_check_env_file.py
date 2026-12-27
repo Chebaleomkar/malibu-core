@@ -501,5 +501,34 @@ class CheckEnvFileTest(unittest.TestCase):
         _, prod_errs = mod.check(prod_compose, f"ROUTER_BACKEND_MODELS_YAML_B64={sealed_b64}\n")
         self.assertTrue(any("ehbp_upstream_url" in e for e in prod_errs), prod_errs)
 
+    def test_appattest_guest_app_ids_check(self):
+        prod_compose = (ROOT / "deploy/tee/docker-compose.prod.yaml").read_text()
+        req, _ = mod.check(prod_compose, "")
+        self.assertIn("APPATTEST_GUEST_APP_IDS", req)
+        compose = "a: ${APPATTEST_GUEST_APP_IDS:?required}\n"
+        # Trailing comma is ignored to match Go's AppAttestGuestConfig.AppIDList().
+        for good in (
+            "ABCDE12345.tech.malibu.ios",
+            "ABCDE12345.tech.malibu.ios,FGHIJ67890.tech.malibu.dev",
+            "ABCDE12345.tech.malibu.ios,",
+        ):
+            self.assertEqual(mod.check(compose, f"APPATTEST_GUEST_APP_IDS={good}\n")[1], [], good)
+        for bad in (
+            "tech.malibu.ios",
+            "abcde12345.tech.malibu.ios",
+            "SHORT.tech.malibu.ios",
+            ",",
+            " , , ",
+            "\"'ABCDE12345.tech.malibu.ios'\"",
+            "'\"ABCDE12345.tech.malibu.ios\"'",
+            "\"'ABCDE12345.tech.malibu.ios,FGHIJ67890.tech.malibu.dev'\"",
+            "\" 'ABCDE12345.tech.malibu.ios' \"",
+            "ABCDE12345." + "a" * 156,
+        ):
+            _, errs = mod.check(compose, f"APPATTEST_GUEST_APP_IDS={bad}\n")
+            self.assertEqual(len(errs), 1, f"{bad!r}: {errs}")
+            self.assertNotIn("ABCDE12345", errs[0])
+            self.assertNotIn("tech.malibu.ios", errs[0])
+
 if __name__ == "__main__":
     unittest.main()
