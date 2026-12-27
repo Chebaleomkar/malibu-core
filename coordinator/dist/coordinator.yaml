@@ -746,9 +746,9 @@ billing:
       prompt_cache_hit_credits_per_mtok: 240000
       completion_credits_per_mtok: 4250000
     zai-org/glm-5.3-uncensored:
-      prompt_credits_per_mtok: 1290000
-      prompt_cache_hit_credits_per_mtok: 200000
-      completion_credits_per_mtok: 2690000
+      prompt_credits_per_mtok: 1770000
+      prompt_cache_hit_credits_per_mtok: 330000
+      completion_credits_per_mtok: 5560000
     zai-org/glm-5.4-uncensored:
       prompt_credits_per_mtok: 1720000
       prompt_cache_hit_credits_per_mtok: 230000
