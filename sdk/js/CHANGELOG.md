@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 - **`malibu login` / `malibu logout`**: browser sign-in through the gateway's
   RFC 8628 device flow (`/v1/auth/device/start` and `/poll`, client name
