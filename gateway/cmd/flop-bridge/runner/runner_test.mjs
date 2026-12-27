@@ -20,6 +20,7 @@ import {
   feeMultiplierToFixedU128,
   flopToWeiBigInt,
   formatHashValue,
+  normalizeHex32,
   normalizeSessionOutput,
   sanitizeChatPayload,
 } from "./lib.mjs";
@@ -1959,4 +1960,340 @@ test("resolveModelIdentity normalizes requestedSlug and sets backendModelName ma
     assert.deepEqual(actualHash, expectedHash);
     assert.notDeepEqual(actualHash, omittedHash);
   });
+});
+
+test("pool_worker derives per-turn settle_tx and extracts TurnReceipt.gN when settleTx is absent", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-proof-test-"));
+  try {
+    const channelBytes = new Uint8Array(32).fill(0x11);
+    const root0 = new Uint8Array(32).fill(0xab);
+    const root1 = new Uint8Array(32).fill(0xcd);
+    const scriptedTurns = [
+      {
+        channelId: channelBytes,
+        receipt: {
+          turnIndex: 0,
+          runningRoot: root0,
+          gN: 42000n,
+          promptTokens: 10,
+          completionTokens: 5,
+          finishReason: "stop",
+        },
+      },
+      {
+        channelId: channelBytes,
+        receipt: {
+          turnIndex: 1,
+          runningRoot: root1,
+          gN: 51000n,
+          promptTokens: 12,
+          completionTokens: 7,
+          finishReason: "stop",
+        },
+      },
+      {
+        channelId: channelBytes,
+        receipt: {
+          turnIndex: 2,
+          gN: 1000n,
+          promptTokens: 4,
+          completionTokens: 2,
+          finishReason: "stop",
+        },
+      },
+    ];
+    let turnPos = 0;
+
+    const fakeSdk = {
+      FlopClient: {
+        createWithKeypair: async () => ({
+          api: {
+            genesisHash: { toU8a: () => new Uint8Array(32).fill(1) },
+            query: {
+              transactionPayment: { nextFeeMultiplier: async () => 10n ** 18n },
+              system: { account: async () => ({ data: { free: 1000n * 10n ** 18n, frozen: 0n } }) },
+            },
+          },
+          disconnect: async () => {},
+        }),
+      },
+      computeChannel: {
+        LongSession: {
+          open: async () => ({
+            turn: async (_env, opts) => {
+              opts.onText?.("ok");
+              return scriptedTurns[turnPos++];
+            },
+            close: async () => {},
+          }),
+        },
+        FileSpendJournal: class FakeJournal {},
+        FlopChainSubmitter: class FakeSubmitter {},
+      },
+    };
+
+    const worker = createPoolWorker({
+      sdk: fakeSdk,
+      signer: { address: "5Buyer" },
+      journalFactory: () => ({}),
+      submitterFactory: () => ({}),
+      resolveModelIdentity: async (_api, model) => ({
+        requestedSlug: model,
+        registryModel: model,
+        registryVersion: "1",
+        modelHash: new Uint8Array(32).fill(0x11),
+        measuredRoot: new Uint8Array(32),
+        decodePolicyHash: new Uint8Array(32),
+        precision: 2,
+      }),
+    });
+
+    assert.equal(
+      (
+        await worker.handle({
+          id: 1,
+          op: "init",
+          config: {
+            network: "local",
+            rpcUrl: "ws://127.0.0.1:9944",
+            journalDir: tmpDir,
+            maxFeeMultiplier: 1.5,
+            balanceFloorFlop: 10,
+            timeoutSeconds: 15,
+            windowSeconds: 1800,
+            minOfferWindowSeconds: 600,
+            maxChannelFlop: 10,
+            budgetFlop: 100,
+            idleTtlSeconds: 60,
+            maxTurnsPerSession: 5,
+            maxSessions: 2,
+          },
+        })
+      ).ok,
+      true,
+    );
+
+    const makeTurn = (id) => ({
+      id,
+      op: "turn",
+      requestId: `proof-req-${id}`,
+      miner: "5M1",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 128,
+      chat: { messages: [{ role: "user", content: "hi" }] },
+    });
+
+    const t0 = await worker.handle(makeTurn(2));
+    assert.equal(t0.ok, true);
+    assert.equal(t0.channel_id, "0x" + "11".repeat(32));
+    assert.equal(t0.settle_tx, `turn:0:0x${"ab".repeat(32)}`);
+    assert.equal(t0.flop_gn, 42000);
+
+    const t1 = await worker.handle(makeTurn(3));
+    assert.equal(t1.ok, true);
+    assert.equal(t1.reused, true);
+    assert.equal(t1.channel_id, "0x" + "11".repeat(32));
+    assert.equal(t1.settle_tx, `turn:1:0x${"cd".repeat(32)}`);
+    assert.equal(t1.flop_gn, 51000);
+    assert.notEqual(t0.settle_tx, t1.settle_tx);
+
+    // Fail-closed: missing runningRoot with absent settleTx leaves settle_tx empty.
+    const t2 = await worker.handle(makeTurn(4));
+    assert.equal(t2.ok, true);
+    assert.equal(t2.settle_tx, "");
+    assert.equal(t2.flop_gn, 1000);
+
+    await worker.handle({ id: 5, op: "shutdown" });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("normalizeSessionOutput reads capital-N gN and preserves string/hex settleTx refs", () => {
+  const fromGn = normalizeSessionOutput({
+    reply: "ok",
+    channelId: "0x" + "aa".repeat(32),
+    settleTx: `turn:0:0x${"ab".repeat(32)}`,
+    receipts: [{ gN: 42000n, promptTokens: 5, completionTokens: 3, finishReason: "stop" }],
+  });
+  assert.equal(fromGn.flop_gn, 42000);
+  assert.equal(fromGn.settle_tx, `turn:0:0x${"ab".repeat(32)}`);
+
+  const hexTx = "0x" + "ef".repeat(32);
+  const fromHex = normalizeSessionOutput({
+    reply: "ok",
+    channelId: new Uint8Array(32).fill(0x22),
+    settleTx: hexTx,
+    receipts: [{ gN: 0n, gn: 99, promptTokens: 1, completionTokens: 1 }],
+  });
+  assert.equal(fromHex.settle_tx, hexTx);
+  // Zero gN falls through to positive legacy gn per existing receipt precedence.
+  assert.equal(fromHex.flop_gn, 99);
+
+  const fromZeroOnly = normalizeSessionOutput({
+    reply: "ok",
+    channelId: new Uint8Array(32).fill(0x22),
+    settleTx: hexTx,
+    receipts: [{ gN: 0n, promptTokens: 1, completionTokens: 1 }],
+  });
+  assert.equal("flop_gn" in fromZeroOnly, false);
+
+  const fromBothPositive = normalizeSessionOutput({
+    reply: "ok",
+    channelId: new Uint8Array(32).fill(0x22),
+    settleTx: hexTx,
+    receipts: [{ gN: 100n, gn: 50, promptTokens: 1, completionTokens: 1 }],
+  });
+  assert.equal(fromBothPositive.flop_gn, 100);
+
+  const fromInvalidFallback = normalizeSessionOutput({
+    reply: "ok",
+    channelId: new Uint8Array(32).fill(0x22),
+    settleTx: hexTx,
+    receipts: [{ gN: -5, gn: Number.NaN, flopGn: Number.POSITIVE_INFINITY, flop_gn: 77 }],
+  });
+  assert.equal(fromInvalidFallback.flop_gn, 77);
+
+  const fromHugeBigInt = normalizeSessionOutput({
+    reply: "ok",
+    channelId: new Uint8Array(32).fill(0x22),
+    settleTx: hexTx,
+    receipts: [{ gN: BigInt(Number.MAX_SAFE_INTEGER) + 12345n }],
+  });
+  assert.equal(fromHugeBigInt.flop_gn, Number.MAX_SAFE_INTEGER);
+});
+
+test("normalizeHex32 enforces canonical non-zero 32-byte hex and pool_worker fails closed on invalid refs", async () => {
+  assert.equal(normalizeHex32(new Uint8Array(32).fill(0xab)), "0x" + "ab".repeat(32));
+  assert.equal(normalizeHex32("  0x" + "AB".repeat(32) + "  "), "0x" + "ab".repeat(32));
+  assert.equal(normalizeHex32(undefined), "");
+  assert.equal(normalizeHex32(null), "");
+  assert.equal(normalizeHex32(""), "");
+  assert.equal(normalizeHex32("   "), "");
+  assert.equal(normalizeHex32({}), "");
+  assert.equal(normalizeHex32(new Uint8Array(0)), "");
+  assert.equal(normalizeHex32(new Uint8Array(16).fill(0xab)), "");
+  assert.equal(normalizeHex32(new Uint8Array(32)), "");
+  assert.equal(normalizeHex32("0x" + "00".repeat(32)), "");
+  assert.equal(normalizeHex32("0x1234"), "");
+  assert.equal(normalizeHex32("0x" + "zz".repeat(32)), "");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-proof-edge-"));
+  try {
+    const channelBytes = new Uint8Array(32).fill(0x11);
+    const validRoot = new Uint8Array(32).fill(0xab);
+    const explicitTxUpper = "0x" + "EF".repeat(32);
+    const scriptedTurns = [
+      // Explicit settleTx overrides pooledSettleRef and is lowercased.
+      { channelId: channelBytes, settleTx: explicitTxUpper, receipt: { turnIndex: 0, runningRoot: validRoot, gN: 10n } },
+      // Invalid runningRoot / turnIndex variants all fail closed to "".
+      { channelId: channelBytes, receipt: { turnIndex: 1, runningRoot: new Uint8Array(32), gN: 10n } },
+      { channelId: channelBytes, receipt: { turnIndex: 2, runningRoot: {}, gN: 10n } },
+      { channelId: channelBytes, receipt: { turnIndex: 3, runningRoot: "   ", gN: 10n } },
+      { channelId: channelBytes, receipt: { turnIndex: -1, runningRoot: validRoot, gN: 10n } },
+      { channelId: channelBytes, receipt: { turnIndex: 0n, runningRoot: validRoot, gN: 10n } },
+      { channelId: channelBytes, receipt: { turnIndex: 1.5, runningRoot: validRoot, gN: 10n } },
+      // Mixed-case valid 32-byte hex runningRoot is lowercased.
+      { channelId: channelBytes, receipt: { turnIndex: 4, runningRoot: "0x" + "CD".repeat(32), gN: 10n } },
+    ];
+    let turnPos = 0;
+
+    const fakeSdk = {
+      FlopClient: {
+        createWithKeypair: async () => ({
+          api: {
+            genesisHash: { toU8a: () => new Uint8Array(32).fill(1) },
+            query: {
+              transactionPayment: { nextFeeMultiplier: async () => 10n ** 18n },
+              system: { account: async () => ({ data: { free: 1000n * 10n ** 18n, frozen: 0n } }) },
+            },
+          },
+          disconnect: async () => {},
+        }),
+      },
+      computeChannel: {
+        LongSession: {
+          open: async () => ({
+            turn: async (_env, opts) => {
+              opts.onText?.("ok");
+              return scriptedTurns[turnPos++];
+            },
+            close: async () => {},
+          }),
+        },
+        FileSpendJournal: class FakeJournal {},
+        FlopChainSubmitter: class FakeSubmitter {},
+      },
+    };
+
+    const worker = createPoolWorker({
+      sdk: fakeSdk,
+      signer: { address: "5Buyer" },
+      journalFactory: () => ({}),
+      submitterFactory: () => ({}),
+      resolveModelIdentity: async (_api, model) => ({
+        requestedSlug: model,
+        registryModel: model,
+        registryVersion: "1",
+        modelHash: new Uint8Array(32).fill(0x11),
+        measuredRoot: new Uint8Array(32),
+        decodePolicyHash: new Uint8Array(32),
+        precision: 2,
+      }),
+    });
+
+    await worker.handle({
+      id: 1,
+      op: "init",
+      config: {
+        network: "local",
+        rpcUrl: "ws://127.0.0.1:9944",
+        journalDir: tmpDir,
+        maxFeeMultiplier: 1.5,
+        balanceFloorFlop: 10,
+        timeoutSeconds: 15,
+        windowSeconds: 1800,
+        minOfferWindowSeconds: 600,
+        maxChannelFlop: 10,
+        budgetFlop: 100,
+        idleTtlSeconds: 60,
+        maxTurnsPerSession: 20,
+        maxSessions: 2,
+      },
+    });
+
+    const makeTurn = (id) => ({
+      id,
+      op: "turn",
+      requestId: `edge-req-${id}`,
+      miner: "5M1",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 128,
+      chat: { messages: [{ role: "user", content: "hi" }] },
+    });
+
+    const expected = [
+      "0x" + "ef".repeat(32),
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "turn:4:0x" + "cd".repeat(32),
+    ];
+    for (let i = 0; i < expected.length; i++) {
+      const res = await worker.handle(makeTurn(i + 2));
+      assert.equal(res.ok, true);
+      assert.equal(res.settle_tx, expected[i], `case ${i}`);
+    }
+
+    await worker.handle({ id: 99, op: "shutdown" });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -176,6 +176,25 @@ export function formatHashValue(value) {
   return String(value);
 }
 
+const HEX32_RE = /^0x[0-9a-f]{64}$/;
+const ZERO_HEX32 = `0x${"0".repeat(64)}`;
+
+/**
+ * Format a 32-byte binary hash or 0x-prefixed 64-hex string as canonical
+ * lowercase 0x-hex, returning "" for missing, malformed, or all-zero values.
+ */
+export function normalizeHex32(value) {
+  if (value instanceof Uint8Array) {
+    if (value.length !== 32) return "";
+    const hex = `0x${Array.from(value, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+    return hex === ZERO_HEX32 ? "" : hex;
+  }
+  if (typeof value !== "string") return "";
+  const lower = value.trim().toLowerCase();
+  if (!HEX32_RE.test(lower) || lower === ZERO_HEX32) return "";
+  return lower;
+}
+
 /**
  * Extract reply, tool calls, finish reason, and verified receipt token usage
  * from @flop-labs/sdk runDirectSession result.
@@ -193,9 +212,21 @@ export function normalizeSessionOutput(result) {
   for (const receipt of receipts) {
     promptTokens += Number(receipt?.promptTokens || 0);
     completionTokens += Number(receipt?.completionTokens || 0);
-    const receiptGn = Number(receipt?.gn ?? receipt?.flopGn ?? receipt?.flop_gn ?? 0);
-    if (Number.isFinite(receiptGn) && receiptGn > 0) {
-      flopGn += receiptGn;
+    // @flop-labs/sdk@0.19.0 exposes TurnReceipt.gN (capital N) as the same
+    // telemetry quantity as legacy gn/flopGn/flop_gn; active-tier points derive
+    // strictly from settled paid_usdc_credits in Coordinator. Clamp bigints
+    // above MAX_SAFE_INTEGER to avoid silent IEEE-754 rounding or Infinity.
+    for (const candidate of [receipt?.gN, receipt?.gn, receipt?.flopGn, receipt?.flop_gn]) {
+      const n =
+        typeof candidate === "bigint"
+          ? candidate > BigInt(Number.MAX_SAFE_INTEGER)
+            ? Number.MAX_SAFE_INTEGER
+            : Number(candidate)
+          : Number(candidate ?? 0);
+      if (Number.isFinite(n) && n > 0) {
+        flopGn += n;
+        break;
+      }
     }
     if (receipt?.finishReason) {
       finishReason = String(receipt.finishReason);
