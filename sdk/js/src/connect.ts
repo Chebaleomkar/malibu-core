@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -73,7 +73,8 @@ Options:
                  -tee models (default model: ${DEFAULT_TEE_MODEL}).
                  Run "malibu proxy" and keep it running.
   --dry-run      Show what would change without writing anything
-  --url <origin> Malibu gateway (default: MALIBU_BASE_URL or ${DEFAULT_MALIBU_ORIGIN})
+  --url <origin> Malibu gateway (default: MALIBU_BASE_URL or ${DEFAULT_MALIBU_ORIGIN});
+                 https, or http on localhost, 127.0.0.1 or [::1]
   -h, --help     Show this help
 
 What each harness gets:
@@ -729,12 +730,24 @@ export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO
     return 1;
   }
 
+  const symlinkedSecrets = plan.edits.filter((e) => {
+    try {
+      return e.secret && lstatSync(e.path).isSymbolicLink();
+    } catch {
+      return false;
+    }
+  });
+  const symlinkNotes = symlinkedSecrets.map(
+    (e) =>
+      `Warning: ${e.path} is a symlink, so your Malibu key was written to ${realpathSync(e.path)}. If that file is in a dotfiles repository, keep it out of version control or run "malibu disconnect ${harness}".`,
+  );
   const out = [
     `Connected ${harness} to Malibu${parsed.tee ? " through the local EHBP proxy" : ""}.`,
     ...plan.edits.map((e) => `  updated ${e.path}`),
     ...plan.summary.map((s) => `  ${s}`),
     `Backups: ${backupDir}. Undo with: malibu disconnect ${harness}`,
     "",
+    ...symlinkNotes,
     ...teeNote,
     ...plan.notes,
     "",

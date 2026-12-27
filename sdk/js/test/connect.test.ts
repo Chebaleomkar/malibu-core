@@ -362,6 +362,15 @@ describe("malibu connect options", () => {
     symlinkSync(real, link);
     assert.equal((await connect(env, ["opencode"])).code, 0);
     assert.ok(lstatSync(link).isSymbolicLink());
+    // A secret-bearing symlinked config gets a warning.
+    const cc = join(home, ".claude", "settings.json");
+    const ccReal = join(home, "dotfiles", "settings.json");
+    put(ccReal, "{}");
+    mkdirSync(dirname(cc), { recursive: true });
+    symlinkSync(ccReal, cc);
+    const r = await connect(env, ["claude-code"]);
+    assert.match(r.io.text(), /is a symlink/);
+    assert.ok(lstatSync(cc).isSymbolicLink());
     assert.equal(JSON.parse(read(real)).model, "malibu/auto");
     assert.equal((await disconnect(env, "opencode")).code, 0);
     assert.ok(lstatSync(link).isSymbolicLink());

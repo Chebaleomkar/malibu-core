@@ -53,7 +53,8 @@ Options:
   --key-stdin         Read an existing key (mp_...) from stdin instead of the browser
   --no-browser        Print the link only (also the default over SSH)
   --force             Replace a key that is already saved
-  --url <origin>      Malibu gateway (default: MALIBU_BASE_URL or ${DEFAULT_MALIBU_ORIGIN})
+  --url <origin>      Malibu gateway (default: MALIBU_BASE_URL or ${DEFAULT_MALIBU_ORIGIN});
+                      https, or http on localhost, 127.0.0.1 or [::1]
   -h, --help          Show this help
 
 Headless: with MALIBU_API_KEY set, "malibu login" saves that key without a
@@ -268,7 +269,9 @@ export async function deviceLogin(opts: DeviceLoginOptions, io: LoginIO): Promis
     }
     if (poll.status === 200) {
       const key = typeof poll.json.api_key === "string" ? poll.json.api_key : poll.json.access_token;
-      if (typeof key !== "string" || !validApiKeyShape(key)) throw new Error("the gateway approved the sign-in but returned no usable key");
+      if (typeof key !== "string" || !validApiKeyShape(key)) {
+        throw new Error(`the gateway approved the sign-in but returned no usable key; revoke any unused "${LOGIN_CLIENT_NAME}" key at ${CONSOLE_KEYS_URL} and run malibu login again`);
+      }
       return key;
     }
     const code = typeof poll.json.error === "string" ? poll.json.error : "";
