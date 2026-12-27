@@ -10,6 +10,7 @@ import {
   runMalibuConnectCli,
   runMalibuDisconnectCli,
   setHermesModel,
+  TEE_PLACEHOLDER_TOKEN,
 } from "../src/connect.js";
 
 const KEY = "mp_connect_test_key_0123456789";
@@ -211,7 +212,7 @@ describe("malibu connect options", () => {
     assert.match(r.io.text(), /malibu proxy/);
     const s = JSON.parse(read(join(home, ".claude", "settings.json")));
     assert.equal(s.env.ANTHROPIC_BASE_URL, "http://127.0.0.1:8473");
-    assert.equal(s.env.ANTHROPIC_AUTH_TOKEN, "unused");
+    assert.equal(s.env.ANTHROPIC_AUTH_TOKEN, TEE_PLACEHOLDER_TOKEN);
     for (const slot of CLAUDE_CODE_MODEL_SLOTS) assert.equal(s.env[slot], DEFAULT_TEE_MODEL);
 
     const o = await connect(env, ["opencode", "--tee", "--model", "glm-5.3-flash-uncensored-tee"]);
@@ -291,6 +292,23 @@ describe("malibu connect options", () => {
     const side = backups(home).filter((f) => f.endsWith(".before-disconnect"));
     assert.equal(side.length, 1);
     assert.equal(read(join(home, ".config", "malibu", "connect", "backups", side[0]!)), '{"theme":"b"}');
+  });
+
+  it("a retried disconnect does not keep already-restored files aside", async () => {
+    const { home, env } = setup();
+    const envPath = join(home, ".hermes", ".env");
+    const cfgPath = join(home, ".hermes", "config.yaml");
+    put(envPath, "A=1\n");
+    put(cfgPath, "agent: {}\n");
+    assert.equal((await connect(env, ["hermes"])).code, 0);
+    // Simulate a disconnect that restored .env and then stopped.
+    writeFileSync(envPath, "A=1\n");
+    const d = await disconnect(env, "hermes");
+    assert.equal(d.code, 0, d.io.text());
+    assert.doesNotMatch(d.io.text(), /changed after connect/);
+    assert.equal(read(envPath), "A=1\n");
+    assert.equal(read(cfgPath), "agent: {}\n");
+    assert.equal(backups(home).length, 0);
   });
 
   it("honours CLAUDE_CONFIG_DIR, CODEX_HOME and HERMES_HOME", async () => {

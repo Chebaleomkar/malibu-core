@@ -22,6 +22,8 @@ export const DEFAULT_MODEL = "auto";
 /** Used with --tee when no --model is given. */
 export const DEFAULT_TEE_MODEL = "deepseek-v4.1-flash-1214-uncensored-tee";
 export const PROXY_ORIGIN = `http://127.0.0.1:${DEFAULT_PROXY_PORT}`;
+/** Claude Code needs some auth token; with --tee the local proxy replaces it with the saved key. */
+export const TEE_PLACEHOLDER_TOKEN = "unused";
 
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const BLOCK_START = "# >>> malibu connect";
@@ -304,8 +306,11 @@ function planClaudeCode(ctx: PlanContext): Plan {
   const summary: string[] = [];
   if (ctx.tee) {
     env.ANTHROPIC_BASE_URL = PROXY_ORIGIN;
-    env.ANTHROPIC_AUTH_TOKEN = "unused";
-    summary.push(`env.ANTHROPIC_BASE_URL = ${PROXY_ORIGIN} (local EHBP proxy)`, "env.ANTHROPIC_AUTH_TOKEN = unused (the proxy adds your key)");
+    env.ANTHROPIC_AUTH_TOKEN = TEE_PLACEHOLDER_TOKEN;
+    summary.push(
+      `env.ANTHROPIC_BASE_URL = ${PROXY_ORIGIN} (local EHBP proxy)`,
+      `env.ANTHROPIC_AUTH_TOKEN = ${TEE_PLACEHOLDER_TOKEN} (the proxy adds your key)`,
+    );
   } else {
     env.ANTHROPIC_BASE_URL = ctx.origin;
     env.ANTHROPIC_AUTH_TOKEN = ctx.key;
@@ -569,6 +574,11 @@ export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO
   const prior = new Map((state?.files ?? []).map((f) => [f.path, f]));
   // On a re-run over files connect wrote and nobody changed since, start from
   // the pre-connect original so the result does not depend on earlier runs.
+  // A file edited since the last connect is merged as it is now, and the
+  // pre-connect backup is kept on purpose: disconnect always returns to the
+  // state before Malibu was connected (never to a copy that already holds
+  // Malibu settings or the key), and keeps the edited file as
+  // *.before-disconnect.
   const base = (path: string): string | undefined => {
     const current = readText(path);
     const entry = prior.get(path);
@@ -708,7 +718,10 @@ export async function runMalibuDisconnectCli(args: readonly string[], io: Connec
   try {
     for (const f of state.files) {
       const current = readText(f.path);
-      if (current !== undefined && sha256(current) !== f.writtenSha256) {
+      // Already back to its pre-connect state (for example a retry after a
+      // disconnect that stopped part-way): nothing to keep aside.
+      const alreadyRestored = f.existed ? current !== undefined && current === readText(f.backup!) : current === undefined;
+      if (current !== undefined && !alreadyRestored && sha256(current) !== f.writtenSha256) {
         ensurePrivateDir(backupDir);
         const keep = join(backupDir, `${harness}-${basename(f.path)}-${ts}.before-disconnect`);
         writeFileAtomic(keep, readFileSync(f.path), 0o600);
