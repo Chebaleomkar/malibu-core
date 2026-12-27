@@ -261,6 +261,9 @@ describe("malibu connect options", () => {
     assert.equal(r.code, 1);
     assert.match(r.io.text(), /malibu login/);
     assert.equal((await connect({ HOME: home, MALIBU_API_KEY: KEY }, ["vim"])).code, 2);
+    const injected = await connect({ HOME: home, MALIBU_API_KEY: "mp_abc\nEVIL=1" }, ["hermes"]);
+    assert.equal(injected.code, 1, "a key with a newline is refused");
+    assert.equal(existsSync(join(home, ".hermes", ".env")), false);
 
     const { home: h2, env } = setup();
     put(join(h2, ".claude", "settings.json"), "{ // comment\n}");

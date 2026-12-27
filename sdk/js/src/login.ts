@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -316,7 +316,8 @@ export async function runMalibuLoginCli(args: readonly string[], io: LoginIO): P
   }
   const env = io.env ?? {};
   const path = malibuApiKeyPath(env);
-  if (existsSync(path) && !parsed.force) {
+  const saved = existsSync(path) ? (readFileSafe(path) ?? "").trim() : undefined;
+  if (saved !== undefined && validApiKeyShape(saved) && !parsed.force) {
     io.stdout(`Already signed in: a key is saved in ${path}.\nRun "malibu login --force" to replace it, or "malibu logout" first.\n`);
     return 0;
   }
@@ -351,7 +352,18 @@ export async function runMalibuLoginCli(args: readonly string[], io: LoginIO): P
   return 0;
 }
 
-export async function runMalibuLogoutCli(args: readonly string[], io: LoginIO): Promise<number> {
+function readFileSafe(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+export async function runMalibuLogoutCli(
+  args: readonly string[],
+  io: LoginIO & { readonly connected?: readonly string[] },
+): Promise<number> {
   if (args.includes("-h") || args.includes("--help")) {
     io.stdout(LOGIN_USAGE);
     return 0;
@@ -373,8 +385,12 @@ export async function runMalibuLogoutCli(args: readonly string[], io: LoginIO): 
     return 0;
   }
   rmSync(path, { force: true });
+  const connected = io.connected ?? [];
   io.stdout(
-    `Deleted ${path}. The key itself still works until you revoke it at ${CONSOLE_KEYS_URL}\nHarnesses you connected keep their settings; run "malibu disconnect <harness>" to undo them.\n`,
+    `Deleted ${path}. The key itself still works until you revoke it at ${CONSOLE_KEYS_URL}\n` +
+      (connected.length > 0
+        ? `Still connected: ${connected.join(", ")}. They keep their settings and stop working once the key is revoked or the file is gone (opencode and codex read it). Undo with: malibu disconnect <harness>\n`
+        : ""),
   );
   return 0;
 }

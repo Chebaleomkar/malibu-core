@@ -162,6 +162,26 @@ describe("malibu login", () => {
     if (isPosix) assert.equal(statSync(join(xdg, "malibu")).mode & 0o777, 0o700);
   });
 
+  it("treats an empty or malformed key file as signed out", async () => {
+    const home = tempHome();
+    const dir = join(home, ".config", "malibu");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "api_key"), "", { mode: 0o600 });
+    const io = capture();
+    assert.equal(await runMalibuLoginCli(["--key-stdin"], { ...io, env: { HOME: home }, readStdin: async () => KEY }), 0);
+    assert.equal(readFileSync(join(dir, "api_key"), "utf8"), `${KEY}\n`);
+  });
+
+  it("logout names harnesses that are still connected", async () => {
+    const home = tempHome();
+    const dir = join(home, ".config", "malibu");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "api_key"), KEY, { mode: 0o600 });
+    const io = capture();
+    assert.equal(await runMalibuLogoutCli([], { ...io, env: { HOME: home }, connected: ["opencode"] }), 0);
+    assert.match(io.out.join(""), /Still connected: opencode/);
+  });
+
   it("logout deletes the key file", async () => {
     const home = tempHome();
     const dir = join(home, ".config", "malibu");

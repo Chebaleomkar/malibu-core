@@ -10,6 +10,7 @@ import {
   malibuApiKeyPath,
   malibuConfigDir,
   resolveOrigin,
+  validApiKeyShape,
   writeFileAtomic,
 } from "./login.js";
 import { DEFAULT_PROXY_PORT } from "./proxy.js";
@@ -506,11 +507,17 @@ const PLANNERS: Record<Exclude<Harness, "cursor">, (ctx: PlanContext) => Plan> =
   hermes: planHermes,
 };
 
+/** The key from MALIBU_API_KEY or the key file; anything not shaped like a key (newlines, '#') is ignored. */
 function readKey(env: Record<string, string | undefined>): string | undefined {
-  if (env.MALIBU_API_KEY && env.MALIBU_API_KEY.trim() !== "") return env.MALIBU_API_KEY.trim();
-  const raw = readText(malibuApiKeyPath(env));
-  const key = raw?.trim();
-  return key ? key : undefined;
+  const fromEnv = env.MALIBU_API_KEY?.trim();
+  if (fromEnv) return validApiKeyShape(fromEnv) ? fromEnv : undefined;
+  const key = readText(malibuApiKeyPath(env))?.trim();
+  return key && validApiKeyShape(key) ? key : undefined;
+}
+
+/** Harnesses with a connect record, for logout's warning. */
+export function connectedHarnesses(env: Record<string, string | undefined>): Harness[] {
+  return HARNESSES.filter((h) => h !== "cursor" && existsSync(statePath(env, h)));
 }
 
 export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO): Promise<number> {
@@ -563,7 +570,7 @@ export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO
 
   const key = readKey(env);
   if (!key) {
-    io.stderr(`Error: no Malibu API key found. Run "malibu login" first (or set MALIBU_API_KEY).\n`);
+    io.stderr(`Error: no valid Malibu API key found. Run "malibu login" first (or set MALIBU_API_KEY).\n`);
     return 1;
   }
 
@@ -727,6 +734,7 @@ export async function runMalibuDisconnectCli(args: readonly string[], io: Connec
     io.stderr(`Error: the backup of ${missing.path} is missing (${missing.backup ?? "not recorded"}); nothing was restored.\n`);
     return 1;
   }
+  let remaining = [...state.files];
   try {
     for (const f of state.files) {
       const current = readText(f.path);
@@ -749,8 +757,12 @@ export async function runMalibuDisconnectCli(args: readonly string[], io: Connec
         rmSync(f.path, { force: true });
         lines.push(`  removed ${f.path} (connect created it)`);
       }
+      // Drop each file from the record as soon as it is restored, so a retry
+      // after a failure part-way never touches it again.
+      if (f.backup) rmSync(f.backup, { force: true });
+      remaining = remaining.filter((x) => x.path !== f.path);
+      if (remaining.length > 0) saveState(env, { ...state, files: remaining });
     }
-    for (const f of state.files) if (f.backup) rmSync(f.backup, { force: true });
     rmSync(statePath(env, harness), { force: true });
   } catch (err) {
     io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}\n${lines.join("\n")}\n`);
