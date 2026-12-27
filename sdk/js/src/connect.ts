@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -24,7 +24,7 @@ export const DEFAULT_MODEL = "auto";
 export const DEFAULT_TEE_MODEL = "deepseek-v4.1-flash-1214-uncensored-tee";
 export const PROXY_ORIGIN = `http://127.0.0.1:${DEFAULT_PROXY_PORT}`;
 /** Claude Code needs some auth token; with --tee the local proxy replaces it with the saved key. */
-export const TEE_PLACEHOLDER_TOKEN = "unused";
+export const TEE_PLACEHOLDER_TOKEN = "malibu-local-proxy";
 
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const BLOCK_START = "# >>> malibu connect";
@@ -563,6 +563,18 @@ function readKey(env: Record<string, string | undefined>): string | undefined {
 /** Harnesses with a connect record, for logout's warning. */
 export function connectBackupDir(env: Record<string, string | undefined>): string {
   return join(connectDir(env), "backups");
+}
+
+/** *.before-disconnect copies kept by disconnect (they may hold the key). */
+export function keptCopies(env: Record<string, string | undefined>): string[] {
+  const dir = connectBackupDir(env);
+  try {
+    return readdirSync(dir)
+      .filter((f) => f.endsWith(".before-disconnect"))
+      .map((f) => join(dir, f));
+  } catch {
+    return [];
+  }
 }
 
 export function connectedHarnesses(env: Record<string, string | undefined>): Harness[] {

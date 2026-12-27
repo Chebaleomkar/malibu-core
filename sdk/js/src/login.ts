@@ -420,7 +420,7 @@ function readFileSafe(path: string): string | undefined {
 
 export async function runMalibuLogoutCli(
   args: readonly string[],
-  io: LoginIO & { readonly connected?: readonly string[]; readonly backupDir?: string },
+  io: LoginIO & { readonly connected?: readonly string[]; readonly backupDir?: string; readonly keptCopies?: readonly string[] },
 ): Promise<number> {
   if (args.includes("-h") || args.includes("--help")) {
     io.stdout(LOGIN_USAGE);
@@ -446,7 +446,10 @@ export async function runMalibuLogoutCli(
           "claude-code and hermes configs hold a copy of the key until you disconnect them.\n"
         : "") +
       (io.backupDir && existsSync(io.backupDir)
-        ? `Backups in ${io.backupDir} may also hold the key; disconnect removes them (keep or delete any *.before-disconnect copies yourself).\n`
+        ? `Backups in ${io.backupDir} may also hold the key; disconnect removes them.\n`
+        : "") +
+      ((io.keptCopies ?? []).length > 0
+        ? `These copies kept by disconnect may hold the key; delete them if you no longer need them:\n${(io.keptCopies ?? []).map((p) => `  ${p}`).join("\n")}\n`
         : ""),
   );
   return 0;

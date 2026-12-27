@@ -5,7 +5,7 @@ import {
   verifyMalibuProof,
   type VerifyMalibuProofOptions,
 } from "./proof.js";
-import { connectBackupDir, connectedHarnesses, runMalibuConnectCli, runMalibuDisconnectCli } from "./connect.js";
+import { connectBackupDir, connectedHarnesses, keptCopies, runMalibuConnectCli, runMalibuDisconnectCli } from "./connect.js";
 import { runMalibuLoginCli, runMalibuLogoutCli } from "./login.js";
 import { runMalibuProxyCli } from "./proxy-cli.js";
 import { runMalibuSellCli } from "./sell.js";
@@ -172,7 +172,7 @@ export async function runMalibuCli(
   }
 
   if (cmd === "logout") {
-    return runMalibuLogoutCli(argv.slice(1), { stdout: io.stdout, stderr: io.stderr, env, connected: connectedHarnesses(env), backupDir: connectBackupDir(env) });
+    return runMalibuLogoutCli(argv.slice(1), { stdout: io.stdout, stderr: io.stderr, env, connected: connectedHarnesses(env), backupDir: connectBackupDir(env), keptCopies: keptCopies(env) });
   }
 
   if (cmd === "connect") {
