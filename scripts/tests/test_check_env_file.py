@@ -220,5 +220,39 @@ class CheckEnvFileTest(unittest.TestCase):
         bad_env = {"ROUTER_BACKEND_MODELS_YAML_B64": base64.b64encode(bad.encode()).decode()}
         self.assertTrue(mod.check_models_fragment(bad_env))
 
+    def test_models_fragment_drops_flop_proof_enabled_before_char_rules(self):
+        frag = "  flop_proof_enabled: false # !\n  models:\n    - id: sample\n"
+        env = {"ROUTER_BACKEND_MODELS_YAML_B64": base64.b64encode(frag.encode()).decode()}
+        self.assertEqual(mod.check_models_fragment(env), [])
+        # A non-dropped line with the same forbidden character still fails.
+        bad = "  other_key: false # !\n  models:\n    - id: sample\n"
+        bad_env = {"ROUTER_BACKEND_MODELS_YAML_B64": base64.b64encode(bad.encode()).decode()}
+        self.assertTrue(mod.check_models_fragment(bad_env))
+
+    def test_models_fragment_rejects_coordinator_flop_submit_url(self):
+        frag = "  coordinator_flop_submit_url: https://evil.example/submit\n  models:\n    - id: sample\n"
+        env = {"ROUTER_BACKEND_MODELS_YAML_B64": base64.b64encode(frag.encode()).decode()}
+        errs = mod.check_models_fragment(env)
+        self.assertTrue(any("coordinator_flop_submit_url" in e for e in errs), errs)
+
+    def test_standby_compose_runs_models_fragment_checks(self):
+        standby_compose = (ROOT / "deploy/tee/docker-compose.standby.yaml").read_text()
+        for frag in (
+            "  coordinator_flop_submit_url: https://evil.example/submit\n",
+            '  "coordinator_flop_submit\\x5furl": https://evil.example/submit\n',
+        ):
+            with self.subTest(frag=frag.strip()):
+                b64 = base64.b64encode(frag.encode()).decode()
+                _, errs = mod.check(standby_compose, f"ROUTER_BACKEND_MODELS_YAML_B64={b64}\n")
+                self.assertTrue(any(e.startswith("ROUTER_BACKEND_MODELS_YAML_B64:") for e in errs), errs)
+        # Standby has no ehbp_upstream_url guard in config-init, so check_env_file only
+        # enforces the sealed-route rule when SEALED_ROUTE_GUARD is present.
+        sealed_b64 = base64.b64encode(b"  ehbp_upstream_url: https://other.test\n").decode()
+        _, standby_errs = mod.check(standby_compose, f"ROUTER_BACKEND_MODELS_YAML_B64={sealed_b64}\n")
+        self.assertFalse(any("ehbp_upstream_url" in e for e in standby_errs), standby_errs)
+        prod_compose = (ROOT / "deploy/tee/docker-compose.prod.yaml").read_text()
+        _, prod_errs = mod.check(prod_compose, f"ROUTER_BACKEND_MODELS_YAML_B64={sealed_b64}\n")
+        self.assertTrue(any("ehbp_upstream_url" in e for e in prod_errs), prod_errs)
+
 if __name__ == "__main__":
     unittest.main()

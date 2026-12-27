@@ -67,6 +67,7 @@ FORBIDDEN_TEE_ENVS = (
 ATTESTED_IMAGE = "ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:"
 POLICY_SHA_LINE = re.compile(r'^ *TEE_ROUTER_UPSTREAM_POLICY_SHA256: "([0-9a-f]{64})"$', re.M)
 SEALED_ROUTE_GUARD = "grep 'ehbp_upstream_url' /tmp/models.yaml"
+FLOP_SUBMIT_URL_GUARD = "grep -q 'coordinator_flop_submit_url' /tmp/models.yaml"
 SEALED_ROUTE_LINE = re.compile(r"^ +ehbp_upstream_url: http://127\.0\.0\.1:18443$")
 
 
@@ -142,8 +143,8 @@ def check_sealed_routes_in_policy(policy, env):
     return errors
 
 
-def check_models_fragment(env):
-    """The rules of the prod config-init (both modes), before the deploy."""
+def check_models_fragment(env, *, check_sealed_routes=True):
+    """The rules of the config-init fragment guard, before the deploy."""
     errors = []
     fragment = _b64(_unquoted(env.get("ROUTER_BACKEND_MODELS_YAML_B64", "")))
     lines = (fragment or b"").decode("utf-8", "replace").split("\n")
@@ -151,15 +152,17 @@ def check_models_fragment(env):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: placeholder token (@@); config-init refuses it")
     if any(line and not line.startswith(" ") for line in lines):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must be indented under router_backend; config-init refuses it")
-    # config-init drops image_max_concurrency and auto_routing_enabled lines before the character rules.
-    lines = [line for line in lines if not re.match(r"^ *(?:image_max_concurrency|auto_routing_enabled) *:", line)]
+    # config-init drops image_max_concurrency, auto_routing_enabled, and flop_proof_enabled lines before the character rules.
+    lines = [line for line in lines if not re.match(r"^ *(?:image_max_concurrency|auto_routing_enabled|flop_proof_enabled) *:", line)]
     if fragment is None or any(c in line for line in lines for c in "!&*\\"):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: not base64, or uses YAML tags, anchors, aliases or backslash escapes; config-init refuses it")
     if fragment is not None and any(b not in range(0x20, 0x7f) and b != 0x0a for b in fragment):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must be printable ASCII (no CR or other line breaks); config-init refuses it")
     if any("snapshot_" in line for line in lines):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must not load a route snapshot; config-init refuses it")
-    if any("ehbp_upstream_url" in line and not SEALED_ROUTE_LINE.match(line) for line in lines):
+    if any("coordinator_flop_submit_url" in line for line in lines):
+        errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must not override coordinator_flop_submit_url; config-init refuses it")
+    if check_sealed_routes and any("ehbp_upstream_url" in line and not SEALED_ROUTE_LINE.match(line) for line in lines):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: every ehbp_upstream_url must be http://127.0.0.1:18443; config-init refuses it")
     return errors
 
@@ -252,8 +255,8 @@ def check(compose_text, env_text):
                         errors.append(f"{OPTIONAL_PAYOUT_TOKEN}: must differ from {other}")
     if ATTESTED_IMAGE in compose_text:
         errors += check_attested(compose_text, env)
-    if SEALED_ROUTE_GUARD in compose_text and env.get("ROUTER_BACKEND_MODELS_YAML_B64", "").strip():
-        errors += check_models_fragment(env)
+    if (SEALED_ROUTE_GUARD in compose_text or FLOP_SUBMIT_URL_GUARD in compose_text) and env.get("ROUTER_BACKEND_MODELS_YAML_B64", "").strip():
+        errors += check_models_fragment(env, check_sealed_routes=SEALED_ROUTE_GUARD in compose_text)
     seen = {}
     for name in OTHER_CREDENTIALS + SCOPED_KEYS:
         val = _unquoted(env.get(name, ""))
