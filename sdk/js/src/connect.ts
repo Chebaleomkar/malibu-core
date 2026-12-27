@@ -306,6 +306,9 @@ function planClaudeCode(ctx: PlanContext): Plan {
   const summary: string[] = [];
   if (ctx.tee) {
     env.ANTHROPIC_BASE_URL = PROXY_ORIGIN;
+    // malibu proxy replaces any client credential with the saved key (see
+    // proxy.ts: a configured apiKey wins); without a saved key it refuses
+    // non-mp_ credentials locally, so this value never leaves the machine.
     env.ANTHROPIC_AUTH_TOKEN = TEE_PLACEHOLDER_TOKEN;
     summary.push(
       `env.ANTHROPIC_BASE_URL = ${PROXY_ORIGIN} (local EHBP proxy)`,
@@ -625,37 +628,46 @@ export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO
   const files: StateFile[] = [];
   try {
     ensurePrivateDir(backupDir);
+    // Phase 1: back up, then record each file with the hash of what is on
+    // disk now (or the previous run's hash), so a write that fails below
+    // leaves a state that still matches the files.
     for (const e of plan.edits) {
       const existing = prior.get(e.path);
       if (existing) {
-        files.push({ ...existing, writtenSha256: sha256(e.next) });
+        files.push({ ...existing });
         continue;
       }
       const current = readText(e.path);
       if (current === undefined) {
-        files.push({ path: e.path, existed: false, writtenSha256: sha256(e.next) });
+        files.push({ path: e.path, existed: false, writtenSha256: "" });
         continue;
       }
       const backup = join(backupDir, `${harness}-${basename(e.path)}-${ts}.bak`);
       writeFileAtomic(backup, readFileSync(e.path), 0o600);
-      files.push({ path: e.path, existed: true, backup, mode: statSync(e.path).mode & 0o7777, writtenSha256: sha256(e.next) });
+      files.push({ path: e.path, existed: true, backup, mode: statSync(e.path).mode & 0o7777, writtenSha256: sha256(current) });
     }
     // Keep files an earlier run touched that this plan no longer edits.
     for (const f of state?.files ?? []) if (!files.some((x) => x.path === f.path)) files.push(f);
-    saveState(env, {
-      version: 1,
-      harness,
-      connectedAt: state?.connectedAt ?? new Date(now).toISOString(),
-      model,
-      tee: parsed.tee,
-      files,
-    });
+    const record = (): void =>
+      saveState(env, {
+        version: 1,
+        harness,
+        connectedAt: state?.connectedAt ?? new Date(now).toISOString(),
+        model,
+        tee: parsed.tee,
+        files,
+      });
+    record();
+    // Phase 2: write each file, then record its new hash.
     for (const e of plan.edits) {
       const entry = files.find((f) => f.path === e.path)!;
-      if (readText(e.path) === e.next) continue;
-      mkdirSync(dirname(e.path), { recursive: true });
-      const mode = entry.existed && entry.mode !== undefined ? (e.secret ? entry.mode & 0o700 : entry.mode) : 0o600;
-      writeFileAtomic(e.path, e.next, mode);
+      if (readText(e.path) !== e.next) {
+        mkdirSync(dirname(e.path), { recursive: true });
+        const mode = entry.existed && entry.mode !== undefined ? (e.secret ? entry.mode & 0o700 : entry.mode) : 0o600;
+        writeFileAtomic(e.path, e.next, mode);
+      }
+      entry.writtenSha256 = sha256(e.next);
+      record();
     }
   } catch (err) {
     io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);

@@ -179,6 +179,8 @@ describe("malibu login", () => {
   it("accepts only https or loopback http gateway origins", () => {
     assert.equal(normalizeOrigin("https://api.malibu.tech/v1/"), "https://api.malibu.tech");
     assert.equal(normalizeOrigin("http://127.0.0.1:8080"), "http://127.0.0.1:8080");
+    assert.equal(normalizeOrigin("http://[::1]:8080"), "http://[::1]:8080");
+    assert.equal(normalizeOrigin("http://localhost:8080/v1"), "http://localhost:8080");
     assert.throws(() => normalizeOrigin("http://api.malibu.tech"), /https/);
     assert.throws(() => normalizeOrigin("https://api.malibu.tech/other"), /origin/);
   });

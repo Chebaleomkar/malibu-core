@@ -311,6 +311,43 @@ describe("malibu connect options", () => {
     assert.equal(backups(home).length, 0);
   });
 
+  it("a file connect created and the user then rewrote is kept aside before disconnect removes it", async () => {
+    const { home, env } = setup();
+    const path = join(home, ".config", "opencode", "opencode.json");
+    assert.equal((await connect(env, ["opencode"])).code, 0);
+    writeFileSync(path, '{"mine":true}');
+    const d = await disconnect(env, "opencode");
+    assert.equal(d.code, 0);
+    assert.equal(existsSync(path), false);
+    const side = backups(home).filter((f) => f.endsWith(".before-disconnect"));
+    assert.equal(side.length, 1);
+    assert.equal(read(join(home, ".config", "malibu", "connect", "backups", side[0]!)), '{"mine":true}');
+  });
+
+  it("a write that fails after the state is saved leaves a state that matches the files", async () => {
+    const { home, env } = setup();
+    const envPath = join(home, ".hermes", ".env");
+    put(envPath, "A=1\n");
+    // config.yaml's parent is a file, so its write fails after .env is written.
+    put(join(home, ".hermes", "config.yaml"), "agent: {}\n");
+    const blocked = { ...env, HERMES_HOME: join(home, ".hermes") };
+    const cfg = join(home, ".hermes", "config.yaml");
+    // Make the config path a directory so the atomic rename fails.
+    const { rmSync } = await import("node:fs");
+    rmSync(cfg);
+    mkdirSync(join(cfg, "x"), { recursive: true });
+    const r = await connect(blocked, ["hermes"]);
+    assert.equal(r.code, 1);
+    const st = JSON.parse(read(join(home, ".config", "malibu", "connect", "hermes.json")));
+    const envEntry = st.files.find((f: { path: string }) => f.path === envPath);
+    assert.ok(envEntry.writtenSha256 !== "", ".env was written and recorded");
+    rmSync(cfg, { recursive: true });
+    const d = await disconnect(blocked, "hermes");
+    assert.equal(d.code, 0, d.io.text());
+    assert.doesNotMatch(d.io.text(), /changed after connect/);
+    assert.equal(read(envPath), "A=1\n");
+  });
+
   it("honours CLAUDE_CONFIG_DIR, CODEX_HOME and HERMES_HOME", async () => {
     const { home, env } = setup();
     const e = { ...env, CLAUDE_CONFIG_DIR: join(home, "cc"), CODEX_HOME: join(home, "cx"), HERMES_HOME: join(home, "hm") };
