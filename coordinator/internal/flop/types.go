@@ -82,6 +82,9 @@ const (
 	ActiveTierBridge = "5x_bridge"
 	ActiveTierNative = "10x_native"
 
+	FundingBridgeTelemetry = "bridge_telemetry"
+	DefaultFlopModel       = "qwen/qwen3-14b"
+
 	// ActiveBridgeMicroPerCredit awards 5,000 pts per $1.00 USDC (1e6 micro-USDC credits)
 	// = 5,000 * 1e6 points_micro / 1e6 credits = 5,000 points_micro per paid credit.
 	ActiveBridgeMicroPerCredit int64 = 5_000
@@ -563,6 +566,9 @@ type LeaderboardMiner struct {
 	TotalMicro         int64   `json:"total_points_micro"`
 	ActiveTier         string  `json:"active_tier"`
 	ActiveMultiplier   int     `json:"active_multiplier"`
+	ActiveBridge       bool    `json:"active_bridge,omitempty"`
+	RoutedCount        int64   `json:"routed_count,omitempty"`
+	RoutedGN           float64 `json:"routed_gn,omitempty"`
 	RankDelta24h       int     `json:"rank_delta_24h"`
 	WashStatus         string  `json:"wash_status"`
 	BehindCDN          bool    `json:"behind_cdn"`
@@ -738,6 +744,24 @@ type RoutedExecutionResponse struct {
 	CappedByBuyerLimit bool   `json:"capped_by_buyer_limit,omitempty"`
 	ZeroReason         string `json:"zero_reason,omitempty"`
 	Duplicate          bool   `json:"duplicate,omitempty"`
+}
+
+type BridgeTelemetryRequest struct {
+	RequestID  string `json:"request_id"`
+	Proof      string `json:"proof"`
+	Model      string `json:"model"`
+	ExecutedAt string `json:"executed_at,omitempty"`
+}
+
+type BridgeTelemetryResponse struct {
+	RequestID    string  `json:"request_id"`
+	PubkeyHex    string  `json:"pubkey_hex"`
+	MinerSS58    string  `json:"miner_ss58"`
+	ActiveBridge bool    `json:"active_bridge"`
+	RoutedCount  int64   `json:"routed_count,omitempty"`
+	FlopGN       float64 `json:"flop_gn"`
+	Duplicate    bool    `json:"duplicate,omitempty"`
+	Ignored      string  `json:"ignored,omitempty"`
 }
 
 // RoutedExecutionRecord persists one verified bridge execution in flop_routed_executions.

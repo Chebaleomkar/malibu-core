@@ -1,6 +1,6 @@
 # SPEC-055 - FLOP Pioneer Leaderboard and Isolated Partner Campaign
 
-**Version:** 0.1.1
+**Version:** 0.1.2
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/49
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
 {
   "spec_id": "SPEC-055",
   "title": "FLOP Pioneer Leaderboard and Isolated Partner Campaign",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "path": "specs/SPEC-055-flop-pioneer-leaderboard.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -31,6 +31,8 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
 }
 ```
 
+**Change log v0.1.2 (2026-12-28):** R003, R005: add proof-verified FLOP bridge telemetry (`POST /internal/flop/bridge-telemetry` + `bridge_telemetry_url`) and `miners[].{active_bridge, routed_count, routed_gn}` on `GET /v1/stats/flop-leaderboard` (`0` points; upgrades into `routed-execution`).
+
 **Change log v0.1.1 (2026-12-23):** R004: closing a Malibu account for good (SPEC-005 §2.1i) deletes its claims, with their handles, and its challenges. Audit events no longer hold handles; migration `038_flop_audit_drop_handles.up.sql` removes them from older events; run it after the coordinator deploy, because an older coordinator still writes them. Traffic of a closed buyer account earns no active-track points.
 
 ## 1. Purpose and Scope
@@ -47,6 +49,9 @@ leaderboard under `SPEC-017 §11b`.
 - **Campaign-only accounting units:** `points_micro` are strictly isolated
   partner-campaign accounting units. They MUST NOT mint, alter, or convert into
   `SPEC-021` `MALIBU` emission ledger entries or `SPEC-022` settlement credits.
+- **Golden-path boundary (`ADR-001..004`):** `coordinator/internal/flop/**` and
+  `gateway/internal/flopbridge/**` sit outside `golden/registry.json` (`bridge-telemetry`
+  touches `0` credits/`0` ledger rows; `routed-execution` only reads `BillingReadDB`).
 - **Database role isolation:** Postgres migration `036_flop_partner_campaign.up.sql`
   creates dedicated role `flop_campaign_writer` (`NOLOGIN`), revokes all
   privileges on FLOP tables from `PUBLIC`, `rewards_writer`, `stats_rollup`,
@@ -115,6 +120,12 @@ All ledger math MUST execute in integer `points_micro` (`1 pt = 1,000,000`):
 - Active tracks: `0x` passive only (`none`), `5x` Play 1 FLOP bridge routed
   executions (`5x_bridge`, `active_malibu_routed`), and `10x` native
   `malibu-node` verified executions (`10x_native`, `active_verified_spec022`).
+- Bridge telemetry (`POST /internal/flop/bridge-telemetry`, `funding = "bridge_telemetry"`)
+  records `active_bridge = true`, `routed_count`, and `routed_gn` with **0**
+  `flop_points_ledger` rows, upgrading into `routed-execution` on paid settlement
+  (keeping `proof.TS` `executed_at` while ledger `epoch_day` uses `charge.Day`,
+  and ANDing `bridge_proof_verified`; `flop_routed_executions` is `flop_campaign_writer`-only
+  with 0 external readers and 0 migration `039` backfill).
 
 ### SPEC-055-R004 - `sr25519` Claim, Profile, and Opt-Out Protocol
 
@@ -136,8 +147,9 @@ points, because its links are erased.
 
 `GET /v1/stats/flop-leaderboard` MUST serve the cached in-memory projection
 with zero DB reads (`SPEC-017 §11b`), exposing `summary` (including
-`sybil_excluded_count`), `miners[]` (capped at `MaxFlopLeaderboardLimit = 2500`,
-with `external_unverified: true` on FLOPMesh-only zero-passive rows), Top-3
+`sybil_excluded_count` and `active_bridge_miners`), `miners[]` (capped at `MaxFlopLeaderboardLimit = 2500`,
+with `external_unverified: true` on FLOPMesh-only zero-passive rows and additive
+`active_bridge`, `routed_count`, and `routed_gn` directory fields), Top-3
 `highlights`, 7-day `race`, `methodology`, optional `sources[]`, and explicit
 coverage counts (`total_indexed`, `sybil_filtered`, `eligible_count`,
 `active_bridge_count`) with zero raw IPs, endpoints, or GitHub IDs. Note that `summary` totals (`total_passive_points`, `total_active_points`,
@@ -150,3 +162,12 @@ weight to claimed clean unclustered miners, `1.0` default, `1.0` (`excluded:
 false`, `reason: "external_sybil_uncorroborated"`) to unauthenticated
 third-party Sybil feed hits (never the `2.0` claimed boost), and `0.0`
 (`excluded: true`) to opted-out or internally wash-flagged miners.
+`POST /internal/flop/bridge-telemetry` enforces 4 KiB strict JSON, pre-verify +
+per-miner expiry-evicted 8,192-slot rate limits, `"bridge:"` `request_id`s,
+telemetry `FlopGN <= 500,000` (`5,000` rows & `25,000,000` GN/miner/day by `proof.TS`; paid `routed-execution` uncapped), and
+HMAC-SHA256 `VerifyBridgeProof` (`15m` window, `60s` `executed_at` skew, migration
+039 indexes; `GatewayServiceToken` rejected). `withFlopCampaign` fails closed (`404`)
+unless independent `MALIBU_FLOP_TELEMETRY_TOKEN` is set on direct loopback
+`listen.internal_port`. `SPEC-055` is authoritative (`CONFORMANCE.json` `pending`,
+`not-deployed`). `flop-bridge` (`bridge_telemetry_url`) posts proofs asynchronously
+(lossy on full `cap=256` queue, 2-attempt retry; `/healthz` `telemetry_dropped`).

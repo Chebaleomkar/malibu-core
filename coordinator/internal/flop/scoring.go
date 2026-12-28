@@ -342,6 +342,9 @@ type SeasonTotals struct {
 	PassiveTodayByPubkey map[string]int64
 	ActiveBridgeByPub    map[string]int64
 	ActiveNativeByPub    map[string]int64
+	RoutedCountByPub     map[string]int64
+	RoutedGNByPub        map[string]float64
+	CommitSeqByPub       map[string]uint64
 	DailyByPubkey        map[string]map[string]int64 // pubkey -> YYYY-MM-DD -> total points_micro
 	ClusterPassiveTotal  map[string]int64
 }
@@ -616,16 +619,18 @@ func BuildLeaderboardPayloadWithPolicy(
 		activeMicro := bridgeMicro + nativeMicro
 		totalMicro := passiveMicro + activeMicro
 
+		routedCount := totals.RoutedCountByPub[m.PubkeyHex]
+		routedGN := math.Round(totals.RoutedGNByPub[m.PubkeyHex])
+		activeBridge := nativeMicro > 0 || bridgeMicro > 0 || routedCount > 0
+
 		tier := ActiveTierNone
 		mult := 0
 		if nativeMicro > 0 {
 			tier = ActiveTierNative
 			mult = 10
-			summary.ActiveNativeMiners++
 		} else if bridgeMicro > 0 {
 			tier = ActiveTierBridge
 			mult = 5
-			summary.ActiveBridgeMiners++
 		}
 
 		claimStatus := StatusUnclaimed
@@ -674,6 +679,9 @@ func BuildLeaderboardPayloadWithPolicy(
 			TotalMicro:         totalMicro,
 			ActiveTier:         tier,
 			ActiveMultiplier:   mult,
+			ActiveBridge:       activeBridge,
+			RoutedCount:        routedCount,
+			RoutedGN:           routedGN,
 			WashStatus:         g.WashStatus,
 			BehindCDN:          m.BehindCDN,
 			ClusterSize:        m.ClusterSize,
@@ -711,6 +719,7 @@ func BuildLeaderboardPayloadWithPolicy(
 			rows[i].RankDelta24h = prev - rows[i].Rank
 		}
 	}
+	summary.ActiveNativeMiners, summary.ActiveBridgeMiners = recountActiveMiners(rows)
 
 	highlights := buildHighlights(rows)
 	race := buildSprintRace(rows, pubBySS58, totals.DailyByPubkey, now)

@@ -1,6 +1,7 @@
 package flopbridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,10 +10,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,7 +23,26 @@ const (
 	// BridgeProofHeader carries the HMAC-SHA256 signed FLOP channel settlement proof
 	// from flop-bridge to the gateway router (never forwarded to buyers).
 	BridgeProofHeader = "X-Malibu-Flop-Proof"
+
+	telQueueCap      = 256
+	telWorkers       = 2
+	telMaxAttempts   = 2
+	telRetryBackoff  = 100 * time.Millisecond
+	telSubmitTimeout = 5 * time.Second
+	telDrainTimeout  = 5 * time.Second
 )
+
+func DeterministicBridgeTelemetryID(ch, tx string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(ch) + "\x00" + strings.TrimSpace(tx)))
+	return "bridge:" + hex.EncodeToString(sum[:])[:32]
+}
+
+type bridgeTelemetryEvent struct {
+	RequestID  string `json:"request_id"`
+	Proof      string `json:"proof"`
+	Model      string `json:"model"`
+	ExecutedAt string `json:"executed_at,omitempty"`
+}
 
 // BridgeProofPayload is the signed settlement attribution payload emitted on
 // completed FLOP channel turns when BridgeProofSecret is configured.
@@ -69,6 +91,14 @@ type Server struct {
 	prewarmNow    func() time.Time
 	prewarmDelay  time.Duration
 	prewarmOpens  []time.Time
+
+	telemetryMu      sync.Mutex
+	telemetryClosed  bool
+	telemetryCh      chan bridgeTelemetryEvent
+	telemetryCancel  context.CancelFunc
+	telemetryWG      sync.WaitGroup
+	telemetryClient  *http.Client
+	telemetryDropped atomic.Uint64
 }
 
 // NewServer constructs a validated FLOP bridge HTTP handler. If runner is nil
@@ -117,6 +147,21 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/v1/models", s.handleModels)
 	s.mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
+	if strings.TrimSpace(cfg.BridgeTelemetryURL) != "" {
+		tc := httpClient
+		if tc == nil {
+			tc = NewSafeHTTPClient(telSubmitTimeout, cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(cfg.BridgeTelemetryURL))
+		}
+		tCtx, tCancel := context.WithCancel(context.Background())
+		s.telemetryCancel, s.telemetryClient, s.telemetryCh = tCancel, tc, make(chan bridgeTelemetryEvent, telQueueCap)
+		for i := 0; i < telWorkers; i++ {
+			s.telemetryWG.Add(1)
+			go s.runBridgeTelemetryWorker(tCtx)
+		}
+		if strings.TrimSpace(cfg.BridgeTelemetryToken) == "" {
+			s.logger.Printf("WARNING: flop-bridge bridge_telemetry_url set without bridge_telemetry_token")
+		}
+	}
 	if cfg.Session.Pool.Enabled && len(cfg.Session.Pool.PrewarmModels) > 0 {
 		if prewarmer, ok := runner.(PrewarmablePoolRunner); ok {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -144,10 +189,123 @@ func (s *Server) Close(ctx context.Context) error {
 		cancel()
 	}
 	s.prewarmWG.Wait()
+
+	s.telemetryMu.Lock()
+	hasTel, tCancel := s.telemetryCh != nil, s.telemetryCancel
+	if !s.telemetryClosed && hasTel {
+		s.telemetryClosed = true
+		close(s.telemetryCh)
+	}
+	s.telemetryMu.Unlock()
+	if hasTel {
+		dCtx, dCancel := context.WithTimeout(ctx, telDrainTimeout)
+		done := make(chan struct{})
+		go func() { s.telemetryWG.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-dCtx.Done():
+			if tCancel != nil {
+				tCancel()
+			}
+			select {
+			case <-done:
+			case <-ctx.Done():
+			}
+		}
+		dCancel()
+		if tCancel != nil {
+			tCancel()
+		}
+	}
+
 	if pool, ok := s.runner.(PooledSessionRunner); ok {
 		return pool.Close(ctx)
 	}
 	return nil
+}
+
+func (s *Server) enqueueBridgeTelemetry(ev bridgeTelemetryEvent) {
+	if strings.TrimSpace(s.cfg.BridgeTelemetryURL) == "" {
+		return
+	}
+	s.telemetryMu.Lock()
+	defer s.telemetryMu.Unlock()
+	if s.telemetryClosed || s.telemetryCh == nil {
+		return
+	}
+	select {
+	case s.telemetryCh <- ev:
+	default:
+		s.logger.Printf("flop-bridge telemetry queue full model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
+	}
+}
+
+func (s *Server) runBridgeTelemetryWorker(wCtx context.Context) {
+	defer s.telemetryWG.Done()
+	u, tok := strings.TrimSpace(s.cfg.BridgeTelemetryURL), strings.TrimSpace(s.cfg.BridgeTelemetryToken)
+	client := s.telemetryClient
+	if client == nil {
+		client = NewSafeHTTPClient(telSubmitTimeout, s.cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(u))
+	}
+	if wCtx == nil {
+		wCtx = context.Background()
+	}
+	for ev := range s.telemetryCh {
+		if wCtx.Err() != nil {
+			s.logger.Printf("flop-bridge telemetry dropped on shutdown model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
+			continue
+		}
+		b, err := json.Marshal(ev)
+		if err != nil {
+			continue
+		}
+		for att := 1; att <= telMaxAttempts; att++ {
+			rCtx, cancel := context.WithTimeout(wCtx, telSubmitTimeout)
+			req, rErr := http.NewRequestWithContext(rCtx, http.MethodPost, u, bytes.NewReader(b))
+			if rErr != nil {
+				cancel()
+				break
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("User-Agent", FlopBridgeUserAgent)
+			if tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			}
+			resp, doErr := client.Do(req)
+			if doErr != nil {
+				cancel()
+				if att < telMaxAttempts && waitRetryBackoff(wCtx, telRetryBackoff) {
+					continue
+				}
+				s.logger.Printf("flop-bridge telemetry transport_error model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
+				break
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			cancel()
+			if (resp.StatusCode == 429 || resp.StatusCode >= 500) && att < telMaxAttempts && waitRetryBackoff(wCtx, telRetryBackoff) {
+				continue
+			}
+			if resp.StatusCode == 409 && strings.Contains(string(body), "proof_replayed") {
+				break
+			}
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				if d := s.telemetryDropped.Add(1); d <= 3 || d%100 == 0 {
+					s.logger.Printf("WARNING: flop-bridge telemetry rejected status=%d model=%s dropped_total=%d", resp.StatusCode, ev.Model, d)
+				}
+			}
+			break
+		}
+	}
+}
+
+func waitRetryBackoff(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
 }
 
 func (s *Server) getPrewarmDelay() time.Duration {
@@ -371,6 +529,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"queue_depth":          s.queue.Depth(),
 		"pool_enabled":         s.cfg.Session.Pool.Enabled,
 		"pool_active_sessions": poolActive,
+		"telemetry_dropped":    s.telemetryDropped.Load(),
 		"models":               models,
 	})
 }
@@ -462,6 +621,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			s.logger.Printf("flop-bridge proof signing error model=%s err=%v", parsed.ModelCfg.UpstreamID, signErr)
 		} else {
 			w.Header().Set(BridgeProofHeader, proof)
+			s.enqueueBridgeTelemetry(bridgeTelemetryEvent{RequestID: DeterministicBridgeTelemetryID(res.ChannelID, res.SettleTx), Proof: proof, Model: parsed.ModelCfg.UpstreamID})
 		}
 	}
 

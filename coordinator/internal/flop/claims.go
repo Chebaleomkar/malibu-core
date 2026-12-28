@@ -205,6 +205,7 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 			return "", err
 		}
 		// Immediately mark opted-out in live routing weights and evict from cached snapshot.
+		persisted := false
 		s.mu.Lock()
 		for i := range s.weights {
 			if s.weights[i].PubkeyHex == pubHex {
@@ -220,6 +221,7 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 			for _, m := range s.cached.Miners {
 				if _, mPub, err := decodeSS58Cached(m.SS58Address); err == nil && mPub == pubHex {
 					removed = true
+					delete(s.lastMinerCommitSeq, m.SS58Address)
 					continue
 				}
 				filtered = append(filtered, m)
@@ -231,15 +233,24 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 				if cp.Summary.EligibleMiners > 0 {
 					cp.Summary.EligibleMiners--
 				}
-				s.cached = &cp
+				cp.Summary.ActiveNativeMiners, cp.Summary.ActiveBridgeMiners = recountActiveMiners(cp.Miners)
+				cp.ActiveBridgeCount = cp.Summary.ActiveBridgeMiners
+				s.writeGen++
+				s.cached, persisted = &cp, true
 			}
 		}
 		s.mu.Unlock()
+		if persisted {
+			s.persistCurrentProjection(ctx, now, "flop opt-out leaderboard projection update failed")
+		}
 		return StatusOptedOut, nil
 	}
 	if err := s.store.ReenrollMiner(ctx, hashNonce(req.Nonce), pubHex, ss58Addr, strings.TrimSpace(req.Signature), now); err != nil {
 		return "", err
 	}
+	s.mu.Lock()
+	delete(s.lastMinerCommitSeq, ss58Addr)
+	s.mu.Unlock()
 	return "reenrolled", nil
 }
 

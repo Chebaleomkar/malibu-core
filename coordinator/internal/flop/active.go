@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -82,6 +83,29 @@ func VerifyBridgeProof(secret, token string, now time.Time) (BridgeProofPayload,
 	return payload, nil
 }
 
+func (s *Service) HasBridgeProofSecret() bool {
+	return s != nil && strings.TrimSpace(s.cfg.BridgeProofSecret) != ""
+}
+
+func (s *Service) MatchesBridgeProofSecret(cand string) bool {
+	if s == nil {
+		return false
+	}
+	sec, cand := strings.TrimSpace(s.cfg.BridgeProofSecret), strings.TrimSpace(cand)
+	if sec == "" || cand == "" {
+		return false
+	}
+	ds, dc := sha256.Sum256([]byte(sec)), sha256.Sum256([]byte(cand))
+	return subtle.ConstantTimeCompare(ds[:], dc[:]) == 1
+}
+
+func (s *Service) resolveStore(ctx context.Context) Store {
+	if st, err := s.currentStore(ctx, false); err == nil && st != nil {
+		return st
+	}
+	return s.store
+}
+
 // RecordRoutedExecution verifies a bridge settlement proof, cross-checks billingReadDB
 // (routed_billing_charges + promo_credit_charges), runs fail-closed self-dealing checks,
 // enforces single-buyer concentration caps, persists into flop_routed_executions and
@@ -108,7 +132,8 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		return RoutedExecutionResponse{}, err
 	}
 
-	clusterCtx, err := s.store.LookupMinerClusterContext(ctx, proof.PubkeyHex)
+	store := s.resolveStore(ctx)
+	clusterCtx, err := store.LookupMinerClusterContext(ctx, proof.PubkeyHex)
 	if err != nil {
 		return RoutedExecutionResponse{}, fmt.Errorf("lookup flop cluster context: %w", err)
 	}
@@ -210,7 +235,7 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		ExecutedAt:          now,
 	}
 
-	commitRes, err := s.store.RecordRoutedExecution(
+	commitRes, err := store.RecordRoutedExecution(
 		ctx,
 		execRec,
 		ledgerPtr,
@@ -236,10 +261,13 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		zeroReason = "single_buyer_daily_cap"
 	}
 	if commitRes.AwardedPointsMicro > 0 {
-		s.applyActiveAwardToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, track, commitRes.AwardedPointsMicro, epochDay, now)
+		s.applyActiveAwardToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, track, commitRes.AwardedPointsMicro, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.MinerCommitSeq, epochDay, now)
 	} else {
 		tier = ActiveTierNone
 		track = ""
+		if commitRes.MinerRoutedCount > 0 {
+			_, _ = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.MinerCommitSeq, now)
+		}
 	}
 
 	return RoutedExecutionResponse{
@@ -255,7 +283,161 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	}, nil
 }
 
-func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss58Addr, track string, awardedMicro int64, epochDay, now time.Time) {
+// MaxBridgeTelemetryTurnFlopGN bounds 1 telemetry report (2% of 25M/day cap); RecordRoutedExecution is uncapped.
+const MaxBridgeTelemetryTurnFlopGN = 500_000.0
+
+// RecordBridgeTelemetry verifies an HMAC settlement proof and records directory liveness/volume (0 points).
+func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetryRequest) (BridgeTelemetryResponse, error) {
+	now := s.now().UTC()
+	proof, err := VerifyBridgeProof(s.cfg.BridgeProofSecret, req.Proof, now)
+	if err != nil {
+		return BridgeTelemetryResponse{}, err
+	}
+	if proof.FlopGN > MaxBridgeTelemetryTurnFlopGN {
+		return BridgeTelemetryResponse{}, fmt.Errorf("%w: flop_gn exceeds telemetry cap", ErrInvalidInput)
+	}
+	reqID := strings.TrimSpace(req.RequestID)
+	if len(reqID) > 256 {
+		return BridgeTelemetryResponse{}, fmt.Errorf("%w: request_id exceeds 256 characters", ErrInvalidInput)
+	}
+	if reqID == "" {
+		reqID = DeterministicBridgeTelemetryID(proof.ChannelID, proof.SettleTx)
+	}
+	storeReqID := reqID
+	if !strings.HasPrefix(storeReqID, "bridge:") {
+		storeReqID = "bridge:" + storeReqID
+	}
+	model := strings.TrimSpace(req.Model)
+	if len(model) > 128 {
+		return BridgeTelemetryResponse{}, fmt.Errorf("%w: model exceeds 128 characters", ErrInvalidInput)
+	}
+	if model == "" {
+		model = DefaultFlopModel
+	}
+
+	// Bucket strictly by HMAC-signed proof.TS so caller executed_at cannot shift UTC day caps near midnight.
+	executedAt := time.Unix(proof.TS, 0).UTC()
+	if raw := strings.TrimSpace(req.ExecutedAt); raw != "" {
+		parsed, pErr := time.Parse(time.RFC3339Nano, raw)
+		if pErr != nil {
+			parsed, pErr = time.Parse(time.RFC3339, raw)
+		}
+		if pErr != nil || parsed.Sub(executedAt).Abs() > maxProofFutureSkew || parsed.After(now.Add(maxProofFutureSkew)) || parsed.Before(now.Add(-30*24*time.Hour)) {
+			return BridgeTelemetryResponse{}, fmt.Errorf("%w: invalid executed_at", ErrInvalidInput)
+		}
+	}
+
+	store := s.resolveStore(ctx)
+	clusterCtx, err := store.LookupMinerClusterContext(ctx, proof.PubkeyHex)
+	if err != nil {
+		return BridgeTelemetryResponse{}, fmt.Errorf("lookup flop cluster context: %w", err)
+	}
+	resp := BridgeTelemetryResponse{RequestID: reqID, PubkeyHex: proof.PubkeyHex, MinerSS58: proof.MinerSS58, FlopGN: proof.FlopGN}
+	if clusterCtx.OptOut {
+		resp.Ignored = "miner_opted_out"
+		return resp, nil
+	}
+	if clusterCtx.WashFlagged {
+		resp.Ignored = "miner_wash_flagged"
+		return resp, nil
+	}
+	commitRes, err := store.RecordRoutedExecution(ctx, RoutedExecutionRecord{
+		RequestID: storeReqID, PubkeyHex: proof.PubkeyHex, MinerSS58: proof.MinerSS58,
+		Model: model, NormalizedModel: billing.NormalizeModelKey(model), Funding: FundingBridgeTelemetry,
+		FlopGN: proof.FlopGN, FlopChannelID: proof.ChannelID, FlopSettleTx: proof.SettleTx,
+		BridgeProofVerified: true, ExecutedAt: executedAt,
+	}, nil, 0, 0, now)
+	if err != nil {
+		return BridgeTelemetryResponse{}, err
+	}
+	if commitRes.Duplicate {
+		resp.ActiveBridge, resp.Duplicate = true, true
+		return resp, nil
+	}
+	if commitRes.DailyTelemetryCapped {
+		resp.ActiveBridge, resp.Ignored = true, "daily_telemetry_cap"
+		return resp, nil
+	}
+	resp.RoutedCount, resp.ActiveBridge = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.MinerCommitSeq, now)
+	return resp, nil
+}
+
+func DeterministicBridgeTelemetryID(ch, tx string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(ch) + "\x00" + strings.TrimSpace(tx)))
+	return "bridge:" + hex.EncodeToString(sum[:])[:32]
+}
+
+func recountActiveMiners(miners []LeaderboardMiner) (nat, br int) {
+	for i := range miners {
+		if miners[i].ActiveTier == ActiveTierNative {
+			nat++
+		} else if miners[i].ActiveTier == ActiveTierBridge || miners[i].ActiveBridge || miners[i].RoutedCount > 0 {
+			br++
+		}
+	}
+	return nat, br
+}
+
+func findSnapshotMinerIdx(miners []LeaderboardMiner, pubHex, addr string) int {
+	for i := range miners {
+		if _, p, err := decodeSS58Cached(miners[i].SS58Address); (err == nil && p == pubHex) || miners[i].SS58Address == addr {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *Service) persistCurrentProjection(ctx context.Context, now time.Time, msg string) {
+	s.projMu.Lock()
+	defer s.projMu.Unlock()
+	s.mu.RLock()
+	snap, gen := s.cached, s.writeGen
+	s.mu.RUnlock()
+	if snap == nil || (gen > 0 && gen == s.lastPersistedGen) {
+		return
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := s.resolveStore(pCtx).UpdateLeaderboardProjection(pCtx, snap, now); err == nil {
+		s.lastPersistedGen = gen
+	} else if s.cfg.OnWarning != nil {
+		s.cfg.OnWarning(msg, err)
+	}
+}
+
+func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex, ss58Addr string, totalCount int64, totalGN float64, commitSeq uint64, now time.Time) (int64, bool) {
+	s.mu.Lock()
+	if s.cached == nil {
+		s.mu.Unlock()
+		return 0, false
+	}
+	prev := s.cached
+	idx := findSnapshotMinerIdx(prev.Miners, pubkeyHex, ss58Addr)
+	if idx < 0 {
+		s.mu.Unlock()
+		return 0, false
+	}
+	miners := append([]LeaderboardMiner(nil), prev.Miners...)
+	row := &miners[idx]
+	if commitSeq > s.lastMinerCommitSeq[row.SS58Address] {
+		s.lastMinerCommitSeq[row.SS58Address] = commitSeq
+		row.RoutedCount, row.RoutedGN = totalCount, math.Round(totalGN)
+		row.ActiveBridge = totalCount > 0 || row.ActiveMicro > 0
+		s.writeGen++
+	}
+	rc := row.RoutedCount
+	up := *prev
+	up.GeneratedAt, up.Miners = now.UTC().Format(time.RFC3339), miners
+	up.Summary.ActiveNativeMiners, up.Summary.ActiveBridgeMiners = recountActiveMiners(miners)
+	up.ActiveBridgeCount = up.Summary.ActiveBridgeMiners
+	s.cached, s.cachedAt = &up, now.UTC()
+	s.mu.Unlock()
+
+	s.persistCurrentProjection(ctx, now, "flop bridge telemetry leaderboard projection update failed")
+	return rc, true
+}
+
+func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss58Addr, track string, awardedMicro int64, totalRoutedCount int64, totalRoutedGN float64, commitSeq uint64, epochDay, now time.Time) {
 	if awardedMicro <= 0 {
 		return
 	}
@@ -269,18 +451,7 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	prev := s.cached
 	miners := make([]LeaderboardMiner, len(prev.Miners))
 	copy(miners, prev.Miners)
-
-	idx := -1
-	for i := range miners {
-		if _, mPub, err := decodeSS58Cached(miners[i].SS58Address); err == nil && mPub == pubkeyHex {
-			idx = i
-			break
-		}
-		if miners[i].SS58Address == ss58Addr {
-			idx = i
-			break
-		}
-	}
+	idx := findSnapshotMinerIdx(miners, pubkeyHex, ss58Addr)
 	if idx < 0 {
 		s.mu.Unlock()
 		return
@@ -293,8 +464,17 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 
 	row := &miners[idx]
 	targetSS58 := row.SS58Address
-	wasBridge := row.ActiveTier == ActiveTierBridge
 	wasNative := row.ActiveTier == ActiveTierNative
+	if commitSeq > s.lastMinerCommitSeq[targetSS58] {
+		s.lastMinerCommitSeq[targetSS58] = commitSeq
+		row.RoutedCount = totalRoutedCount
+		row.RoutedGN = math.Round(totalRoutedGN)
+	} else if totalRoutedCount > row.RoutedCount {
+		row.RoutedCount = totalRoutedCount
+		row.RoutedGN = math.Round(totalRoutedGN)
+	}
+	row.ActiveBridge = true
+	s.writeGen++
 	row.ActiveMicro += awardedMicro
 	row.TotalMicro = row.PassiveMicro + row.ActiveMicro
 	row.ActivePoints = microToPoints(row.ActiveMicro)
@@ -305,19 +485,11 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	if track == TrackActiveVerified022 {
 		row.ActiveTier = ActiveTierNative
 		row.ActiveMultiplier = 10
-		if !wasNative {
-			summary.ActiveNativeMiners++
-			if wasBridge && summary.ActiveBridgeMiners > 0 {
-				summary.ActiveBridgeMiners--
-			}
-		}
 	} else if !wasNative {
 		row.ActiveTier = ActiveTierBridge
 		row.ActiveMultiplier = 5
-		if !wasBridge {
-			summary.ActiveBridgeMiners++
-		}
 	}
+	summary.ActiveNativeMiners, summary.ActiveBridgeMiners = recountActiveMiners(miners)
 
 	sort.Slice(miners, func(i, j int) bool {
 		if miners[i].TotalMicro != miners[j].TotalMicro {
@@ -369,14 +541,18 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 		Highlights:  buildHighlights(miners),
 		Race:        race,
 		Methodology: prev.Methodology,
+
+		Sources:           prev.Sources,
+		TotalIndexed:      prev.TotalIndexed,
+		SybilFiltered:     prev.SybilFiltered,
+		EligibleCount:     prev.EligibleCount,
+		ActiveBridgeCount: summary.ActiveBridgeMiners,
 	}
 	s.cached = updated
 	s.cachedAt = now.UTC()
 	s.mu.Unlock()
 
-	if err := s.store.UpdateLeaderboardProjection(ctx, updated, now); err != nil && s.cfg.OnWarning != nil {
-		s.cfg.OnWarning("flop active leaderboard projection update failed", err)
-	}
+	s.persistCurrentProjection(ctx, now, "flop active leaderboard projection update failed")
 }
 
 type routedBillingFact struct {

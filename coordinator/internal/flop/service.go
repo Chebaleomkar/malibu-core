@@ -56,10 +56,15 @@ type Service struct {
 	storeMu          sync.RWMutex
 	storeUnavailable bool
 
+	// Lock order: refreshMu -> projMu -> mu (mu is never held when acquiring projMu).
 	mu                       sync.RWMutex
 	refreshMu                sync.Mutex
+	projMu                   sync.Mutex
+	lastPersistedGen         uint64
 	cached                   *LeaderboardPayload
 	cachedAt                 time.Time
+	writeGen                 uint64
+	lastMinerCommitSeq       map[string]uint64
 	weights                  []RoutingWeightEntry
 	lastGoodFirstset         *CatalogSnapshot
 	lastGoodFirstsetAt       time.Time
@@ -120,6 +125,8 @@ func NewService(cfg Config) *Service {
 		store:            cfg.Store,
 		storeUnavailable: cfg.StoreUnavailable,
 		now:              cfg.Now,
+
+		lastMinerCommitSeq: make(map[string]uint64),
 	}
 }
 
@@ -468,6 +475,10 @@ func (s *Service) Refresh(parent context.Context) error {
 	epochDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	epochDayStr := epochDay.Format("2006-01-02")
 
+	s.mu.RLock()
+	genBefore := s.writeGen
+	s.mu.RUnlock()
+
 	store, _ := s.currentStore(ctx, false)
 	claims, optOuts, existingDaily, historyDays, totals, err := store.LoadCampaignState(ctx, epochDay)
 	if err != nil {
@@ -684,10 +695,60 @@ func (s *Service) Refresh(parent context.Context) error {
 	}
 
 	s.mu.Lock()
+	for addr := range s.lastMinerCommitSeq {
+		if _, mPub, err := decodeSS58Cached(addr); err == nil && optOuts[mPub] {
+			delete(s.lastMinerCommitSeq, addr)
+		}
+	}
+	var prevBySS58 map[string]LeaderboardMiner
+	if s.cached != nil && s.writeGen > genBefore {
+		prevBySS58 = make(map[string]LeaderboardMiner, len(s.cached.Miners))
+		for _, pm := range s.cached.Miners {
+			prevBySS58[pm.SS58Address] = pm
+		}
+	}
+	carried, ptsCarried := false, false
+	for i := range payload.Miners {
+		row := &payload.Miners[i]
+		_, mPub, decErr := decodeSS58Cached(row.SS58Address)
+		if decErr == nil && optOuts[mPub] {
+			continue
+		}
+		seq := totals.CommitSeqByPub[mPub]
+		pm, ok := prevBySS58[row.SS58Address]
+		if ok && s.lastMinerCommitSeq[row.SS58Address] > seq {
+			row.ActiveBridge = pm.ActiveBridge || row.ActiveMicro > 0
+			row.RoutedCount, row.RoutedGN, carried = pm.RoutedCount, pm.RoutedGN, true
+		} else {
+			s.lastMinerCommitSeq[row.SS58Address] = seq
+		}
+		if ok && pm.ActiveMicro > row.ActiveMicro {
+			row.ActiveMicro, row.ActivePoints = pm.ActiveMicro, pm.ActivePoints
+			row.TotalMicro = row.PassiveMicro + row.ActiveMicro
+			row.TotalPoints = microToPoints(row.TotalMicro)
+			row.ActiveTier, row.ActiveMultiplier, row.ActiveBridge = pm.ActiveTier, pm.ActiveMultiplier, true
+			carried, ptsCarried = true, true
+		}
+	}
+	if ptsCarried {
+		var sA, sT float64
+		for _, m := range payload.Miners {
+			sA, sT = sA+m.ActivePoints, sT+m.TotalPoints
+		}
+		payload.Summary.TotalActivePoints, payload.Summary.TotalPoints = round6(sA), round6(sT)
+	}
+	if carried {
+		payload.Summary.ActiveNativeMiners, payload.Summary.ActiveBridgeMiners = recountActiveMiners(payload.Miners)
+		payload.ActiveBridgeCount = payload.Summary.ActiveBridgeMiners
+		s.writeGen++
+	}
 	s.cached = payload
 	s.cachedAt = now
 	s.weights = weights
 	s.mu.Unlock()
+	if carried {
+		s.persistCurrentProjection(ctx, now, "flop refresh leaderboard projection update failed")
+	}
 	return nil
 }
 

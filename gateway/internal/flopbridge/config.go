@@ -64,6 +64,10 @@ type Config struct {
 	Session                SessionConfig       `yaml:"session"`
 	Models                 []ModelConfig       `yaml:"models"`
 	Runner                 RunnerConfig        `yaml:"runner"`
+
+	BridgeTelemetryURL      string `yaml:"bridge_telemetry_url"`
+	BridgeTelemetryToken    string `yaml:"bridge_telemetry_token"`
+	BridgeTelemetryTokenEnv string `yaml:"bridge_telemetry_token_env"`
 }
 
 // WalletConfig identifies the buyer Substrate keypair used to fund FLOP
@@ -311,6 +315,12 @@ func (c *Config) ResolveEnv() error {
 	if c.BridgeProofSecret, err = resolveSecretWithOptionalEnv("bridge_proof_secret", "bridge_proof_secret_env", c.BridgeProofSecret, c.BridgeProofSecretEnv); err != nil {
 		return err
 	}
+	if c.BridgeTelemetryURL, err = resolveEnvValue("bridge_telemetry_url", c.BridgeTelemetryURL); err != nil {
+		return err
+	}
+	if c.BridgeTelemetryToken, err = resolveSecretWithOptionalEnv("bridge_telemetry_token", "bridge_telemetry_token_env", c.BridgeTelemetryToken, c.BridgeTelemetryTokenEnv); err != nil {
+		return err
+	}
 	if c.RoutingWeightsToken, err = resolveSecretWithOptionalEnv("routing_weights_token", "routing_weights_token_env", c.RoutingWeightsToken, c.RoutingWeightsTokenEnv); err != nil {
 		return err
 	}
@@ -505,6 +515,14 @@ func (c Config) Validate() error {
 		allowLoopback := c.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(rawWeightsURL)
 		if _, err := ValidateEndpointURL(rawWeightsURL, allowLoopback); err != nil {
 			return fmt.Errorf("routing_weights_url: %w", err)
+		}
+	}
+	if u := strings.TrimSpace(c.BridgeTelemetryURL); u != "" {
+		if _, err := ValidateEndpointURL(u, c.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(u)); err != nil {
+			return fmt.Errorf("bridge_telemetry_url: %w", err)
+		}
+		if strings.TrimSpace(c.BridgeProofSecret) == "" {
+			return errors.New("bridge_proof_secret is required when bridge_telemetry_url is configured")
 		}
 	}
 	if err := c.validateWallet(); err != nil {

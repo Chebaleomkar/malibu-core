@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"net/http"
+	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -141,16 +145,50 @@ func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool
 	return svc, cleanup
 }
 
-// withFlopCampaign mounts /internal/flop/* (SPEC-055) on the buyer internal server surface.
+func isStrictLoopbackBindAddr(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if strings.EqualFold(s, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(s)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
+func sameSecretConstantTime(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	da, db := sha256.Sum256([]byte(a)), sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(da[:], db[:]) == 1
+}
+
+// withFlopCampaign mounts /internal/flop/* on Coordinator's internal listener.
 func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, logger zerolog.Logger) http.Handler {
 	if svc == nil || cfg == nil {
 		return base
 	}
-	handler := flop.NewHandler(svc, cfg.Auth.GatewayServiceToken, logger.With().Str("subsystem", "flop").Logger())
+	subLog := logger.With().Str("subsystem", "flop").Logger()
+	handler := flop.NewHandler(svc, cfg.Auth.GatewayServiceToken, subLog)
+	tok := strings.TrimSpace(os.Getenv("MALIBU_FLOP_TELEMETRY_TOKEN"))
+	loopOK := cfg.Listen.InternalPort > 0 && isStrictLoopbackBindAddr(cfg.Listen.InternalBindAddress)
+	enabled := tok != "" && svc.HasBridgeProofSecret() && loopOK && !svc.MatchesBridgeProofSecret(tok) && !sameSecretConstantTime(tok, cfg.Auth.GatewayServiceToken)
+	if enabled {
+		handler.WithTelemetryServiceToken(tok)
+	} else {
+		subLog.Warn().Bool("token_set", tok != "").Bool("loopback", loopOK).Msg("flop bridge telemetry disabled (404; check flop-bridge /healthz telemetry_dropped)")
+	}
+	// onGatewayInternalListener checks gatewayInternalListenerKey{} set only by newGatewayInternalHandler on internalHTTP (never any header); requestPaths checks raw/escaped/cleaned forms.
 	mux := http.NewServeMux()
 	mux.Handle(flop.InternalPrefix, handler)
 	mux.Handle("/", base)
-	return mux
+	const telPath = flop.InternalPrefix + "bridge-telemetry"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slices.Contains(requestPaths(r), telPath) && (r.URL.Path != telPath || r.URL.EscapedPath() != telPath || !enabled || !onGatewayInternalListener(r) || !flop.IsDirectLoopbackRequest(r)) {
+			writeInternalNotFound(w)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 type flopGenesisAdapter struct {

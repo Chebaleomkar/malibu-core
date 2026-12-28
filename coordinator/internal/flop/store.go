@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-ss58"
+	"github.com/lib/pq"
 )
 
 var (
@@ -95,12 +96,33 @@ type MinerClusterContext struct {
 	WashFlagged   bool
 }
 
+const (
+	MaxDailyBridgeTelemetryPerMiner   = 5_000
+	MaxDailyBridgeTelemetryGNPerMiner = 25_000_000.0
+)
+
+// packMinerCommitSeq packs append-only BIGSERIAL id (036, 0 DELETEs) + one-way paid count into uint64.
+func packMinerCommitSeq(maxID, paid uint64) uint64 {
+	return (min(maxID, (1<<36)-1) << 28) | min(paid, (1<<28)-1)
+}
+
+func isPGReqIDConflict(err error) bool {
+	var e *pq.Error
+	return errors.As(err, &e) && e.Code == "23505" && e.Constraint == "flop_routed_executions_request_id_key"
+}
+
 // RoutedExecutionCommitResult reports the atomic outcome of persisting a
 // routed execution and any capped active points ledger credit.
 type RoutedExecutionCommitResult struct {
 	Duplicate          bool
 	AwardedPointsMicro int64
 	CappedByBuyerLimit bool
+
+	UpgradedFromTelemetry bool
+	DailyTelemetryCapped  bool
+	MinerRoutedCount      int64
+	MinerRoutedGN         float64
+	MinerCommitSeq        uint64 // monotonic per-miner commit sequence under flop_pub
 }
 
 // Store abstracts durable persistence for the isolated FLOP campaign ledger.
@@ -133,6 +155,8 @@ type MemoryStore struct {
 	executions      map[string]RoutedExecutionRecord
 	execByChannel   map[string]string
 	execLedgerAward map[string]int64
+	execRowID       map[string]uint64
+	nextExecID      uint64
 	projection      *LeaderboardPayload
 }
 
@@ -148,6 +172,7 @@ func NewMemoryStore() *MemoryStore {
 		executions:      make(map[string]RoutedExecutionRecord),
 		execByChannel:   make(map[string]string),
 		execLedgerAward: make(map[string]int64),
+		execRowID:       make(map[string]uint64),
 	}
 }
 
@@ -409,8 +434,20 @@ func (s *MemoryStore) LoadCampaignState(_ context.Context, day time.Time) (map[s
 		PassiveTodayByPubkey: make(map[string]int64),
 		ActiveBridgeByPub:    make(map[string]int64),
 		ActiveNativeByPub:    make(map[string]int64),
+		RoutedCountByPub:     make(map[string]int64),
+		RoutedGNByPub:        make(map[string]float64),
+		CommitSeqByPub:       make(map[string]uint64),
 		DailyByPubkey:        make(map[string]map[string]int64),
 		ClusterPassiveTotal:  make(map[string]int64),
+	}
+	for _, ex := range s.executions {
+		if _, seen := totals.CommitSeqByPub[ex.PubkeyHex]; !seen {
+			cnt, gn, seq := s.minerStatsLocked(ex.PubkeyHex, optOuts[ex.PubkeyHex])
+			totals.CommitSeqByPub[ex.PubkeyHex] = seq
+			if cnt > 0 {
+				totals.RoutedCountByPub[ex.PubkeyHex], totals.RoutedGNByPub[ex.PubkeyHex] = cnt, gn
+			}
+		}
 	}
 	for _, e := range s.ledger {
 		dKey := e.EpochDay.UTC().Format("2006-01-02")
@@ -505,18 +542,87 @@ func (s *MemoryStore) LookupMinerClusterContext(_ context.Context, pubkeyHex str
 	return ctx, nil
 }
 
+func isMinerIneligible(m MinerUpsert, hasMiner, optedOut bool) bool {
+	return optedOut || (hasMiner && (m.OptOut || m.WashStatus == WashFlagged || m.WashStatus == WashExcluded))
+}
+
+func (s *MemoryStore) minerStatsLocked(pub string, optedOut bool) (cnt int64, gn float64, seq uint64) {
+	m, hasM := s.miners[pub]
+	inelig := isMinerIneligible(m, hasM, optedOut)
+	var maxID, paid uint64
+	for k, ex := range s.executions {
+		if ex.PubkeyHex != pub {
+			continue
+		}
+		if id := s.execRowID[k]; id > maxID {
+			maxID = id
+		}
+		if ex.Funding != FundingBridgeTelemetry {
+			paid++
+		}
+		if !inelig && ex.BridgeProofVerified {
+			cnt++
+			gn += ex.FlopGN
+		}
+	}
+	seq = packMinerCommitSeq(maxID, paid)
+	return cnt, gn, seq
+}
+
+func canUpgradeTelemetryTurn(existingFunding, newFunding, existingPub, newPub, existingCh, newCh, existingTx, newTx string) bool {
+	return existingFunding == FundingBridgeTelemetry && newFunding != FundingBridgeTelemetry &&
+		existingPub == newPub && newCh != "" && newTx != "" && existingCh == newCh && existingTx == newTx
+}
+
+func isPostUpgradeTelemetryRetry(existingFunding, newFunding, existingPub, newPub, existingCh, newCh, existingTx, newTx, newReqID string) bool {
+	return newFunding == FundingBridgeTelemetry && existingFunding != FundingBridgeTelemetry &&
+		existingPub == newPub && existingCh == newCh && existingTx == newTx &&
+		newReqID == DeterministicBridgeTelemetryID(newCh, newTx)
+}
+
 func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecutionRecord, ledger *LedgerEntry, buyerConcentrationCapMicro int64, minDistinctBuyers int, _ time.Time) (RoutedExecutionCommitResult, error) {
+	if rec.Funding == FundingBridgeTelemetry && ledger != nil {
+		return RoutedExecutionCommitResult{}, fmt.Errorf("%w: bridge_telemetry must not award ledger points", ErrInvalidInput)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, dup := s.executions[rec.RequestID]; dup {
-		return RoutedExecutionCommitResult{Duplicate: true}, nil
+	var upgradedReqID string
+	if existing, dup := s.executions[rec.RequestID]; dup {
+		if canUpgradeTelemetryTurn(existing.Funding, rec.Funding, existing.PubkeyHex, rec.PubkeyHex, existing.FlopChannelID, rec.FlopChannelID, existing.FlopSettleTx, rec.FlopSettleTx) {
+			upgradedReqID = rec.RequestID
+		} else {
+			return RoutedExecutionCommitResult{Duplicate: true}, nil
+		}
 	}
 	chKey := ""
 	if rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
 		chKey = rec.FlopChannelID + "\x00" + rec.FlopSettleTx
 		if existingReq, exists := s.execByChannel[chKey]; exists && existingReq != rec.RequestID {
-			return RoutedExecutionCommitResult{}, ErrProofReplayed
+			existing, ok := s.executions[existingReq]
+			if ok && isPostUpgradeTelemetryRetry(existing.Funding, rec.Funding, existing.PubkeyHex, rec.PubkeyHex, existing.FlopChannelID, rec.FlopChannelID, existing.FlopSettleTx, rec.FlopSettleTx, rec.RequestID) {
+				return RoutedExecutionCommitResult{Duplicate: true}, nil
+			}
+			if ok && upgradedReqID == "" && canUpgradeTelemetryTurn(existing.Funding, rec.Funding, existing.PubkeyHex, rec.PubkeyHex, existing.FlopChannelID, rec.FlopChannelID, existing.FlopSettleTx, rec.FlopSettleTx) {
+				upgradedReqID = existingReq
+			} else {
+				return RoutedExecutionCommitResult{}, ErrProofReplayed
+			}
+		}
+	}
+
+	if rec.Funding == FundingBridgeTelemetry && upgradedReqID == "" {
+		d0 := rec.ExecutedAt.UTC().Truncate(24 * time.Hour)
+		var n int
+		var gn float64
+		for _, ex := range s.executions {
+			if ex.PubkeyHex == rec.PubkeyHex && !ex.ExecutedAt.Before(d0) && ex.ExecutedAt.Before(d0.Add(24*time.Hour)) {
+				n++
+				gn += ex.FlopGN
+			}
+		}
+		if n >= MaxDailyBridgeTelemetryPerMiner || gn+rec.FlopGN > MaxDailyBridgeTelemetryGNPerMiner {
+			return RoutedExecutionCommitResult{DailyTelemetryCapped: true}, nil
 		}
 	}
 
@@ -559,7 +665,41 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 		}
 	}
 
+	mCur, hasM := s.miners[rec.PubkeyHex]
+	_, isOpted := s.optOuts[rec.PubkeyHex]
+	ineligible := isMinerIneligible(mCur, hasM, isOpted)
+	var rowID uint64
+	if upgradedReqID != "" {
+		if s.execLedgerAward[upgradedReqID] > 0 {
+			return RoutedExecutionCommitResult{}, ErrProofReplayed
+		}
+		rowID = s.execRowID[upgradedReqID]
+		if p, ok := s.executions[upgradedReqID]; ok {
+			if !p.ExecutedAt.IsZero() {
+				rec.ExecutedAt = p.ExecutedAt
+			}
+			if p.FlopGN > 0 {
+				rec.FlopGN = p.FlopGN
+			}
+			rec.BridgeProofVerified = !ineligible && p.BridgeProofVerified && rec.BridgeProofVerified
+			if p.FlopChannelID != "" && p.FlopSettleTx != "" {
+				delete(s.execByChannel, p.FlopChannelID+"\x00"+p.FlopSettleTx)
+			}
+		}
+		if upgradedReqID != rec.RequestID {
+			delete(s.executions, upgradedReqID)
+			delete(s.execLedgerAward, upgradedReqID)
+			delete(s.execRowID, upgradedReqID)
+		}
+	} else if ineligible {
+		rec.BridgeProofVerified = false
+	}
+	if rowID == 0 {
+		s.nextExecID++
+		rowID = s.nextExecID
+	}
 	s.executions[rec.RequestID] = rec
+	s.execRowID[rec.RequestID] = rowID
 	if chKey != "" {
 		s.execByChannel[chKey] = rec.RequestID
 	}
@@ -572,9 +712,14 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 			s.execLedgerAward[rec.RequestID] = awarded
 		}
 	}
+	minerCount, minerGN, minerSeq := s.minerStatsLocked(rec.PubkeyHex, isOpted)
 	return RoutedExecutionCommitResult{
-		AwardedPointsMicro: awarded,
-		CappedByBuyerLimit: capped,
+		UpgradedFromTelemetry: upgradedReqID != "",
+		AwardedPointsMicro:    awarded,
+		CappedByBuyerLimit:    capped,
+		MinerRoutedCount:      minerCount,
+		MinerRoutedGN:         minerGN,
+		MinerCommitSeq:        minerSeq,
 	}, nil
 }
 
@@ -1064,6 +1209,9 @@ func (s *PGStore) LoadCampaignState(ctx context.Context, day time.Time) (map[str
 		PassiveTodayByPubkey: make(map[string]int64),
 		ActiveBridgeByPub:    make(map[string]int64),
 		ActiveNativeByPub:    make(map[string]int64),
+		RoutedCountByPub:     make(map[string]int64),
+		RoutedGNByPub:        make(map[string]float64),
+		CommitSeqByPub:       make(map[string]uint64),
 		DailyByPubkey:        make(map[string]map[string]int64),
 		ClusterPassiveTotal:  make(map[string]int64),
 	}
@@ -1105,7 +1253,30 @@ func (s *PGStore) LoadCampaignState(ctx context.Context, day time.Time) (map[str
 		}
 		perDay[dKey] += pts
 	}
-	return claims, optOuts, daily, historyDays, totals, lRows.Err()
+	if err := lRows.Err(); err != nil {
+		return nil, nil, nil, nil, SeasonTotals{}, err
+	}
+
+	eRows, err := s.db.QueryContext(ctx, `SELECT e.pubkey_hex,COALESCE(MAX(e.id),0),COUNT(*) FILTER (WHERE e.funding!='bridge_telemetry'),COUNT(*) FILTER (WHERE e.bridge_proof_verified),COALESCE(SUM(e.flop_gn) FILTER (WHERE e.bridge_proof_verified),0) FROM flop_routed_executions e LEFT JOIN flop_miners_current m ON m.pubkey_hex=e.pubkey_hex WHERE COALESCE(m.opt_out,FALSE)=FALSE AND COALESCE(m.wash_status,'') NOT IN ('flagged','excluded') GROUP BY e.pubkey_hex`)
+	if err != nil {
+		return nil, nil, nil, nil, SeasonTotals{}, err
+	}
+	defer func() { _ = eRows.Close() }()
+	for eRows.Next() {
+		var pub string
+		var maxID, paid, cnt int64
+		var gn float64
+		if err := eRows.Scan(&pub, &maxID, &paid, &cnt, &gn); err != nil {
+			return nil, nil, nil, nil, SeasonTotals{}, err
+		}
+		if seq := packMinerCommitSeq(uint64(max(0, maxID)), uint64(max(0, paid))); seq > 0 {
+			totals.CommitSeqByPub[pub] = seq
+		}
+		if !optOuts[pub] && cnt > 0 {
+			totals.RoutedCountByPub[pub], totals.RoutedGNByPub[pub] = cnt, gn
+		}
+	}
+	return claims, optOuts, daily, historyDays, totals, eRows.Err()
 }
 
 func (s *PGStore) PersistRefresh(ctx context.Context, miners []MinerUpsert, daily []DailySnapshotMetrics, ledger []LedgerEntry, projection *LeaderboardPayload, now time.Time) error {
@@ -1317,37 +1488,82 @@ func (s *PGStore) LookupMinerClusterContext(ctx context.Context, pubkeyHex strin
 }
 
 func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecutionRecord, ledger *LedgerEntry, buyerConcentrationCapMicro int64, minDistinctBuyers int, now time.Time) (RoutedExecutionCommitResult, error) {
+	if rec.Funding == FundingBridgeTelemetry && ledger != nil {
+		return RoutedExecutionCommitResult{}, fmt.Errorf("%w: bridge_telemetry must not award ledger points", ErrInvalidInput)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return RoutedExecutionCommitResult{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Lock order: L1 flop_ch -> L2 sorted(flop_req) -> L3 flop_pub -> L4 legacy hashtext(pubkey) for rolling-deploy compatibility.
+	var locks []string
+	reqKeys := []string{rec.RequestID}
+	if rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
+		locks = append(locks, "flop_ch:"+rec.FlopChannelID+":"+rec.FlopSettleTx)
+		if det := DeterministicBridgeTelemetryID(rec.FlopChannelID, rec.FlopSettleTx); det != rec.RequestID {
+			reqKeys = append(reqKeys, det)
+			sort.Strings(reqKeys)
+		}
+	}
+	for _, rk := range reqKeys {
+		locks = append(locks, "flop_req:"+rk)
+	}
+	for _, lk := range append(locks, "flop_pub:"+rec.PubkeyHex) {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, lk); err != nil {
+			return RoutedExecutionCommitResult{}, err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, rec.PubkeyHex); err != nil {
 		return RoutedExecutionCommitResult{}, err
 	}
 
-	var existingReq string
-	err = tx.QueryRowContext(ctx, `SELECT request_id FROM flop_routed_executions WHERE request_id = $1`, rec.RequestID).Scan(&existingReq)
+	var upgradeRowID, exID int64
+	var exFund, exPub, exCh, exTx string
+	err = tx.QueryRowContext(ctx, `SELECT id, funding, pubkey_hex, flop_channel_id, flop_settle_tx FROM flop_routed_executions WHERE request_id = $1 FOR UPDATE`, rec.RequestID).
+		Scan(&exID, &exFund, &exPub, &exCh, &exTx)
 	if err == nil {
-		return RoutedExecutionCommitResult{Duplicate: true}, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+		if canUpgradeTelemetryTurn(exFund, rec.Funding, exPub, rec.PubkeyHex, exCh, rec.FlopChannelID, exTx, rec.FlopSettleTx) {
+			upgradeRowID = exID
+		} else {
+			return RoutedExecutionCommitResult{Duplicate: true}, nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return RoutedExecutionCommitResult{}, err
 	}
 
-	if rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
-		var replayReq string
-		err = tx.QueryRowContext(ctx, `
-			SELECT request_id FROM flop_routed_executions
-			 WHERE flop_channel_id = $1 AND flop_settle_tx = $2 AND request_id != $3
-			 LIMIT 1`, rec.FlopChannelID, rec.FlopSettleTx, rec.RequestID,
-		).Scan(&replayReq)
+	if upgradeRowID == 0 && rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
+		err = tx.QueryRowContext(ctx, `SELECT id, funding, pubkey_hex, flop_channel_id, flop_settle_tx FROM flop_routed_executions WHERE flop_channel_id = $1 AND flop_settle_tx = $2 AND request_id != $3 ORDER BY id ASC LIMIT 1 FOR UPDATE`,
+			rec.FlopChannelID, rec.FlopSettleTx, rec.RequestID).Scan(&exID, &exFund, &exPub, &exCh, &exTx)
 		if err == nil {
-			return RoutedExecutionCommitResult{}, ErrProofReplayed
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+			if isPostUpgradeTelemetryRetry(exFund, rec.Funding, exPub, rec.PubkeyHex, exCh, rec.FlopChannelID, exTx, rec.FlopSettleTx, rec.RequestID) {
+				return RoutedExecutionCommitResult{Duplicate: true}, nil
+			}
+			if canUpgradeTelemetryTurn(exFund, rec.Funding, exPub, rec.PubkeyHex, exCh, rec.FlopChannelID, exTx, rec.FlopSettleTx) {
+				upgradeRowID = exID
+			} else {
+				return RoutedExecutionCommitResult{}, ErrProofReplayed
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return RoutedExecutionCommitResult{}, err
+		}
+	}
+
+	if rec.Funding == FundingBridgeTelemetry && upgradeRowID == 0 {
+		d0 := rec.ExecutedAt
+		if d0.IsZero() {
+			d0 = now
+		}
+		d0 = d0.UTC().Truncate(24 * time.Hour)
+		var n int
+		var gn float64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(flop_gn), 0) FROM flop_routed_executions WHERE pubkey_hex = $1 AND executed_at >= $2 AND executed_at < $3`,
+			rec.PubkeyHex, d0, d0.Add(24*time.Hour)).Scan(&n, &gn); err != nil {
+			return RoutedExecutionCommitResult{}, err
+		}
+		if n >= MaxDailyBridgeTelemetryPerMiner || gn+rec.FlopGN > MaxDailyBridgeTelemetryGNPerMiner {
+			return RoutedExecutionCommitResult{DailyTelemetryCapped: true}, nil
 		}
 	}
 
@@ -1416,17 +1632,46 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 	if executedAt.IsZero() {
 		executedAt = now.UTC()
 	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO flop_routed_executions (
-			request_id, hold_id, pubkey_hex, miner_ss58, model, normalized_model,
-			funding, buyer_account_id_hash, paid_usdc_credits, flop_gn,
-			flop_channel_id, flop_settle_tx, bridge_proof_verified, executed_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-		rec.RequestID, rec.HoldID, rec.PubkeyHex, rec.MinerSS58, rec.Model, rec.NormalizedModel,
-		rec.Funding, rec.BuyerAccountIDHash, rec.PaidUSDCCredits, rec.FlopGN,
-		rec.FlopChannelID, rec.FlopSettleTx, rec.BridgeProofVerified, executedAt.UTC(),
-	); err != nil {
+	var inelig bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM flop_miner_opt_outs WHERE pubkey_hex=$1) OR EXISTS(SELECT 1 FROM flop_miners_current WHERE pubkey_hex=$1 AND (opt_out OR wash_status IN ('flagged','excluded')))`, rec.PubkeyHex).Scan(&inelig); err != nil {
 		return RoutedExecutionCommitResult{}, err
+	}
+	ver := rec.BridgeProofVerified && !inelig
+	// Upgrade keeps telemetry executed_at (daily cap day) and ANDs bridge_proof_verified; ledger uses charge.Day.
+	if upgradeRowID > 0 {
+		res, err := tx.ExecContext(ctx, `UPDATE flop_routed_executions SET request_id=$1,hold_id=$2,miner_ss58=$3,model=$4,normalized_model=$5,funding=$6,buyer_account_id_hash=$7,paid_usdc_credits=$8,flop_gn=CASE WHEN flop_routed_executions.flop_gn>0 THEN flop_routed_executions.flop_gn ELSE $9 END,bridge_proof_verified=CASE WHEN $16 THEN FALSE ELSE (flop_routed_executions.bridge_proof_verified AND $10) END WHERE id=$11 AND funding=$12 AND pubkey_hex=$13 AND flop_channel_id=$14 AND flop_settle_tx=$15 AND NOT EXISTS (SELECT 1 FROM flop_routed_executions x WHERE x.request_id=$1 AND x.id!=$11)`,
+			rec.RequestID, rec.HoldID, rec.MinerSS58, rec.Model, rec.NormalizedModel, rec.Funding, rec.BuyerAccountIDHash, rec.PaidUSDCCredits, rec.FlopGN, ver, upgradeRowID, FundingBridgeTelemetry, rec.PubkeyHex, rec.FlopChannelID, rec.FlopSettleTx, inelig)
+		if isPGReqIDConflict(err) {
+			return RoutedExecutionCommitResult{Duplicate: true}, nil
+		}
+		if err != nil {
+			return RoutedExecutionCommitResult{}, err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			var dup bool
+			if err == nil {
+				err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM flop_routed_executions WHERE request_id=$1)`, rec.RequestID).Scan(&dup)
+			}
+			if err != nil {
+				return RoutedExecutionCommitResult{}, err
+			}
+			if dup {
+				return RoutedExecutionCommitResult{Duplicate: true}, nil
+			}
+			return RoutedExecutionCommitResult{}, ErrProofReplayed
+		}
+	} else {
+		res, err := tx.ExecContext(ctx, `INSERT INTO flop_routed_executions (request_id,hold_id,pubkey_hex,miner_ss58,model,normalized_model,funding,buyer_account_id_hash,paid_usdc_credits,flop_gn,flop_channel_id,flop_settle_tx,bridge_proof_verified,executed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (request_id) DO NOTHING`,
+			rec.RequestID, rec.HoldID, rec.PubkeyHex, rec.MinerSS58, rec.Model, rec.NormalizedModel, rec.Funding, rec.BuyerAccountIDHash, rec.PaidUSDCCredits, rec.FlopGN, rec.FlopChannelID, rec.FlopSettleTx, ver, executedAt.UTC())
+		if err != nil {
+			return RoutedExecutionCommitResult{}, err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			if err != nil {
+				return RoutedExecutionCommitResult{}, err
+			}
+			return RoutedExecutionCommitResult{Duplicate: true}, nil
+		}
 	}
 
 	if ledger != nil && awarded > 0 {
@@ -1442,12 +1687,25 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		}
 	}
 
+	var maxID, paid, cnt int64
+	var gn float64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0),COUNT(*) FILTER (WHERE funding!='bridge_telemetry'),COUNT(*) FILTER (WHERE bridge_proof_verified),COALESCE(SUM(flop_gn) FILTER (WHERE bridge_proof_verified),0) FROM flop_routed_executions WHERE pubkey_hex=$1`, rec.PubkeyHex).Scan(&maxID, &paid, &cnt, &gn); err != nil {
+		return RoutedExecutionCommitResult{}, err
+	}
+	if inelig {
+		cnt, gn = 0, 0
+	}
 	if err := tx.Commit(); err != nil {
 		return RoutedExecutionCommitResult{}, err
 	}
 	return RoutedExecutionCommitResult{
 		AwardedPointsMicro: awarded,
 		CappedByBuyerLimit: capped,
+
+		UpgradedFromTelemetry: upgradeRowID > 0,
+		MinerRoutedCount:      cnt,
+		MinerRoutedGN:         gn,
+		MinerCommitSeq:        packMinerCommitSeq(uint64(max(0, maxID)), uint64(max(0, paid))),
 	}, nil
 }
 
