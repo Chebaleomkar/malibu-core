@@ -1,4 +1,5 @@
 {
+  "slow_lane_busy_overflow_note": "Slow-lane busy-slots overflow (SPEC-005 v0.6.101 I.17): routed_billing.go takes the busy-slots PAYG overflow in the slow lane only with slow_lane_overflow; otherwise the covered request keeps its plan admit or plan_slots_busy refusal. Seller earnings, payouts and the hold seller record are unchanged.",
   "auth_email_unfunded_402_note": "AdmitRoutedHold returns ErrRoutedInsufficientPrepaid instead of ErrRoutedBillingUnsupported for unfunded accounts; no seller-ledger transition changes.",
   "unlimited_reaper_pacing_note": "SPEC-005 v0.6.90: coordinator routed billing wires OnUnlimitedPaced counter hook and 25m ReapStaleUnlimitedRoutedHolds alongside unchanged 3h reaper. Seller ledger transitions unchanged.",
   "free_access_hardening_note": "Free-access hardening: routedbilling fallback is scoped to configured free-access requests (zero-bound, zero seller attribution). Transitions unchanged.",

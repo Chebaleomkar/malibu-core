@@ -332,3 +332,259 @@ func TestUnlimitedPaygOverflowSlowLane(t *testing.T) {
 		t.Fatalf("pace after overflow = %s, want 1997s", got)
 	}
 }
+
+// TestUnlimitedPaygOverflowSlotsFullByLane: the gateway's full slots
+// (unlimited_slots_full) overflow onto PAYG in the fast lane whatever
+// slow_lane_overflow says, and in the slow lane only with
+// slow_lane_overflow; without it the slow-lane plan admit stands and nothing
+// is billed (SPEC-005 Appendix I.17).
+func TestUnlimitedPaygOverflowSlotsFullByLane(t *testing.T) {
+	for _, tc := range []struct {
+		lane         string
+		slowOverflow bool
+		wantOverflow bool
+	}{
+		{UnlimitedLaneFast, false, true},
+		{UnlimitedLaneFast, true, true},
+		{UnlimitedLaneSlow, false, false},
+		{UnlimitedLaneSlow, true, true},
+	} {
+		t.Run(fmt.Sprintf("%s/slow_lane_overflow=%v", tc.lane, tc.slowOverflow), func(t *testing.T) {
+			store := openTestBillingStore(t)
+			slowLaneTestConfig(store)
+			ctx := context.Background()
+			t0 := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+			const acct = "acct_lane_full"
+			subscribeAgentsForTest(t, store, acct, 1, t0)
+			seedAdditionalPrepaidDeposit(t, store, acct, "lane-full-credits", 5_000_000, t0)
+			at := t0
+			if tc.lane == UnlimitedLaneSlow {
+				// Past the daily allowance; the pacing clock allows the
+				// next admit at t0 + 2001 s.
+				h1, err := admitUnlimitedTest(t, store, acct, "req_s1", slowLaneModel, t0)
+				if err != nil || !h1.UnlimitedApplied {
+					t.Fatalf("h1: %+v %v", h1, err)
+				}
+				closeUnlimitedTest(t, store, h1.HoldID, 0, 0, 12_000, t0.Add(time.Second))
+				at = t0.Add(2001 * time.Second)
+			}
+			setBusyForTest(t, store, acct, UnlimitedBusyPaygOverflow, tc.slowOverflow, at)
+			stBefore, err := store.GetUnlimitedStatus(ctx, acct, at)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			h, err := admitOverflowTest(t, store, acct, "req_full", slowLaneModel, true, true, at)
+			if err != nil {
+				t.Fatalf("admit: %v", err)
+			}
+			if tc.wantOverflow {
+				if h.UnlimitedApplied || h.BillingMode != RoutedBillingModePaygOverflow || h.BoundCredits <= 0 || paygOverflowColumn(t, store, h.HoldID) != 1 {
+					t.Fatalf("want PAYG overflow: %+v", h)
+				}
+				stAfter, err := store.GetUnlimitedStatus(ctx, acct, at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stAfter.NextAdmitUTC != stBefore.NextAdmitUTC || stAfter.Requests != stBefore.Requests {
+					t.Fatalf("overflow moved the plan: before %+v after %+v", stBefore, stAfter)
+				}
+				return
+			}
+			// Slow lane without slow_lane_overflow: the plan admit, not PAYG.
+			if !h.UnlimitedApplied || h.UnlimitedLane != UnlimitedLaneSlow || h.BillingMode != "" || h.BoundCredits != 0 || paygOverflowColumn(t, store, h.HoldID) != 0 {
+				t.Fatalf("want slow-lane plan admit: %+v", h)
+			}
+			if h.UnlimitedBusyBehavior != UnlimitedBusyPaygOverflow {
+				t.Fatalf("plan admit must report the busy behavior: %q", h.UnlimitedBusyBehavior)
+			}
+			charge := closeUnlimitedTest(t, store, h.HoldID, 2_000, 0, 1_000, at.Add(time.Second))
+			if charge.GrossCredits != 0 || !charge.UnlimitedApplied {
+				t.Fatalf("slow-lane plan close must not bill: %+v", charge)
+			}
+		})
+	}
+}
+
+// TestUnlimitedPaygOverflowCeilingSlowLane: the coordinator's 2 x slots
+// ceiling follows the same lane rule as the gateway's full slots. A request
+// the slow lane would carry (past the daily allowance) or pace (inside it,
+// where open holds' worst case exceeds what is left) overflows only with
+// slow_lane_overflow, else it keeps the plan_slots_busy refusal; a fast-lane
+// request overflows on payg_overflow alone.
+func TestUnlimitedPaygOverflowCeilingSlowLane(t *testing.T) {
+	for _, region := range []string{"fast", "boundary", "past_allowance"} {
+		for _, slowOverflow := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/slow_lane_overflow=%v", region, slowOverflow), func(t *testing.T) {
+				store := openTestBillingStore(t)
+				cfg := slowLaneTestConfig(store)
+				t0 := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+				const acct = "acct_ceiling_slow"
+				subscribeAgentsForTest(t, store, acct, 1, t0)
+				seedAdditionalPrepaidDeposit(t, store, acct, "ceiling-credits", 5_000_000, t0)
+
+				// Fill the ceiling in the fast lane under a large
+				// allowance, then (except for "fast") lower it back: past
+				// it once 12 000 units are settled, else inside it with
+				// the open holds' worst case above what is left.
+				wide := cfg
+				wide.FairUseUnitsPerDay = 1_000_000_000
+				store.SetUnlimitedPlanConfig(wide)
+				at := t0
+				if region == "past_allowance" {
+					h1, err := admitUnlimitedTest(t, store, acct, "req_s1", slowLaneModel, t0)
+					if err != nil || !h1.UnlimitedApplied {
+						t.Fatalf("h1: %+v %v", h1, err)
+					}
+					closeUnlimitedTest(t, store, h1.HoldID, 0, 0, 12_000, t0.Add(time.Second))
+					at = t0.Add(2 * time.Second)
+				}
+				for i := 0; i < UnlimitedSlotsPerSeat*2; i++ {
+					h, err := admitOverflowTest(t, store, acct, fmt.Sprintf("req_fill_%d", i), slowLaneModel, true, false, at)
+					if err != nil || !h.UnlimitedApplied || h.UnlimitedLane != UnlimitedLaneFast {
+						t.Fatalf("fill %d: %+v %v", i, h, err)
+					}
+				}
+				if region != "fast" {
+					store.SetUnlimitedPlanConfig(cfg)
+				}
+				setBusyForTest(t, store, acct, UnlimitedBusyPaygOverflow, slowOverflow, at)
+
+				h, err := admitOverflowTest(t, store, acct, "req_ceiling", slowLaneModel, true, false, at)
+				if region == "fast" || slowOverflow {
+					if err != nil || h.UnlimitedApplied || h.BillingMode != RoutedBillingModePaygOverflow || h.BoundCredits <= 0 {
+						t.Fatalf("want PAYG overflow: %+v %v", h, err)
+					}
+					return
+				}
+				if !errors.Is(err, ErrUnlimitedSlotsBusy) || busyErr(t, err).BusyBehavior != UnlimitedBusyPaygOverflow || busyErr(t, err).OverflowDeclined {
+					t.Fatalf("want plan_slots_busy refusal, got %+v %v", h, err)
+				}
+				var n int
+				if err := store.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM routed_holds WHERE request_id = 'req_ceiling'`).Scan(&n); err != nil || n != 0 {
+					t.Fatalf("refusal must write no hold: n=%d %v", n, err)
+				}
+			})
+		}
+	}
+}
+
+// TestUnlimitedPaygOverflowSlotsFullBucketSlowLane: on the token-bucket slow
+// lane, the gateway's full slots keep the slow-lane plan admit without
+// slow_lane_overflow and overflow with it.
+func TestUnlimitedPaygOverflowSlotsFullBucketSlowLane(t *testing.T) {
+	for _, slowOverflow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("slow_lane_overflow=%v", slowOverflow), func(t *testing.T) {
+			store := openTestBillingStore(t)
+			cfg := bucketTestConfig(store, 36_000)
+			cfg.SlowLaneInflightPerSeat = 5
+			store.SetUnlimitedPlanConfig(cfg)
+			t0 := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+			const acct = "acct_bucket_full"
+			subscribeAgentsForTest(t, store, acct, 1, t0)
+			seedAdditionalPrepaidDeposit(t, store, acct, "bucket-full-credits", 5_000_000, t0)
+			h1 := mustAdmitBucket(t, store, acct, "req_b1", t0)
+			closeUnlimitedTest(t, store, h1.HoldID, 0, 0, 10, t0.Add(time.Second))
+			at := t0.Add(2 * time.Second)
+			setBusyForTest(t, store, acct, UnlimitedBusyPaygOverflow, slowOverflow, at)
+
+			h, err := admitOverflowTest(t, store, acct, "req_full", slowLaneModel, true, true, at)
+			if err != nil {
+				t.Fatalf("admit: %v", err)
+			}
+			if slowOverflow {
+				if h.UnlimitedApplied || h.BillingMode != RoutedBillingModePaygOverflow || h.BoundCredits <= 0 {
+					t.Fatalf("want PAYG overflow: %+v", h)
+				}
+				return
+			}
+			if !h.UnlimitedApplied || h.UnlimitedLane != UnlimitedLaneSlow || h.BillingMode != "" || h.BoundCredits != 0 || paygOverflowColumn(t, store, h.HoldID) != 0 {
+				t.Fatalf("want slow-lane plan admit: %+v", h)
+			}
+		})
+	}
+}
+
+// TestUnlimitedPaygOverflowCeilingBucketBoundary: on the token bucket the
+// ceiling's lane uses the same daily-boundary test as the bucket admit
+// (open provisional charges plus this request's), not the worst case: a
+// request the bucket would admit at full speed stays a fast-lane refusal
+// that overflows on payg_overflow alone.
+func TestUnlimitedPaygOverflowCeilingBucketBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		allowance    int64
+		wantOverflow bool
+	}{
+		// 11 provisional charges of 4 000 fit, worst cases do not: fast.
+		{"provisional_fits", 1_000_000, true},
+		// Provisional charges exceed what is left: slow, refused.
+		{"provisional_exceeds", 20_000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := openTestBillingStore(t)
+			cfg := bucketTestConfig(store, 36_000)
+			t0 := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+			const acct = "acct_bucket_ceiling"
+			subscribeAgentsForTest(t, store, acct, 1, t0)
+			seedAdditionalPrepaidDeposit(t, store, acct, "bucket-ceiling-credits", 50_000_000, t0)
+			admit := func(requestID string) (RoutedHold, error) {
+				return store.AdmitRoutedHold(context.Background(), RoutedHoldAdmission{
+					AccountID: acct, RequestID: requestID, Model: slowLaneModel, NormalizedModel: slowLaneModel,
+					Funding: RoutedFundingAuto, MaxPromptTokens: 2_000_000, MaxOutputTokens: 500_000,
+					PromptRatePerMtok: 50_000, CompletionRateMtok: 250_000, GlobalMultiplierPPM: 1_000_000,
+					UnlimitedOverflow: true, Now: t0,
+				})
+			}
+			wide := cfg
+			wide.FairUseUnitsPerDay = 1_000_000_000_000
+			store.SetUnlimitedPlanConfig(wide)
+			for i := 0; i < UnlimitedSlotsPerSeat*2; i++ {
+				h, err := admit(fmt.Sprintf("req_fill_%d", i))
+				if err != nil || !h.UnlimitedApplied || h.UnlimitedLane != UnlimitedLaneFast {
+					t.Fatalf("fill %d: %+v %v", i, h, err)
+				}
+			}
+			narrow := cfg
+			narrow.FairUseUnitsPerDay = tc.allowance
+			store.SetUnlimitedPlanConfig(narrow)
+			setBusyForTest(t, store, acct, UnlimitedBusyPaygOverflow, false, t0)
+
+			h, err := admit("req_ceiling")
+			if tc.wantOverflow {
+				if err != nil || h.UnlimitedApplied || h.BillingMode != RoutedBillingModePaygOverflow {
+					t.Fatalf("want PAYG overflow (fast lane): %+v %v", h, err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrUnlimitedSlotsBusy) || busyErr(t, err).OverflowDeclined {
+				t.Fatalf("want plan_slots_busy refusal (slow lane): %+v %v", h, err)
+			}
+		})
+	}
+}
+
+// TestUnlimitedPaygOverflowCeilingNoDailyAllowance: without a daily
+// allowance the slow lane is off, so a ceiling refusal is fast-lane and
+// overflows on payg_overflow alone.
+func TestUnlimitedPaygOverflowCeilingNoDailyAllowance(t *testing.T) {
+	store := openTestBillingStore(t)
+	cfg := slowLaneTestConfig(store)
+	cfg.FairUseUnitsPerDay = 0
+	store.SetUnlimitedPlanConfig(cfg)
+	t0 := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	const acct = "acct_ceiling_nodaily"
+	subscribeAgentsForTest(t, store, acct, 1, t0)
+	seedAdditionalPrepaidDeposit(t, store, acct, "nodaily-credits", 5_000_000, t0)
+	for i := 0; i < UnlimitedSlotsPerSeat*2; i++ {
+		h, err := admitOverflowTest(t, store, acct, fmt.Sprintf("req_fill_%d", i), slowLaneModel, true, false, t0)
+		if err != nil || !h.UnlimitedApplied || h.UnlimitedLane != UnlimitedLaneFast {
+			t.Fatalf("fill %d: %+v %v", i, h, err)
+		}
+	}
+	setBusyForTest(t, store, acct, UnlimitedBusyPaygOverflow, false, t0)
+	h, err := admitOverflowTest(t, store, acct, "req_ceiling", slowLaneModel, true, false, t0)
+	if err != nil || h.UnlimitedApplied || h.BillingMode != RoutedBillingModePaygOverflow {
+		t.Fatalf("want PAYG overflow (no daily allowance is fast lane): %+v %v", h, err)
+	}
+}

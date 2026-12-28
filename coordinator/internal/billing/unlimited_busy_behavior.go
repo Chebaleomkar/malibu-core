@@ -72,14 +72,18 @@ func ValidUnlimitedBusyBehavior(b string) bool {
 	return false
 }
 
-// overflowFor reports whether this setting lets a covered request refused
-// for busy slots (slotsBusy) or slow-lane pacing (!slotsBusy) overflow onto
-// PAYG.
-func (b UnlimitedBusySettings) overflowFor(slotsBusy bool) bool {
+// overflowFor reports whether this setting lets a covered request that busy
+// slots or slow-lane pacing would refuse overflow onto PAYG (SPEC-005
+// Appendix I.17). slowLane says the refusal belongs to the slow lane: a
+// slow-lane pacing refusal, or busy slots (the coordinator ceiling or the
+// gateway's full slots) for a request the slow lane would carry. Outside the
+// slow lane payg_overflow alone overflows; in it, only with
+// slow_lane_overflow. This is the single owner of that rule.
+func (b UnlimitedBusySettings) overflowFor(slowLane bool) bool {
 	if b.BusyBehavior != UnlimitedBusyPaygOverflow {
 		return false
 	}
-	return slotsBusy || b.SlowLaneOverflow
+	return !slowLane || b.SlowLaneOverflow
 }
 
 func (s *Store) ensureUnlimitedBusySettingsTable(ctx context.Context) error {
