@@ -753,7 +753,7 @@ UPDATE unlimited_pace
 			}
 		}
 		for _, h := range open {
-			closeUnlimitedTest(t, store, h.id, 672_000, 0, 0, end)
+			closeUnlimitedTest(t, store, h.id, 672_000, 0, 0, h.closeAt)
 			total += maxReq
 		}
 		bound := cfg.SlowLaneBurstUnits + rate*24 + cfg.SlowLaneDeferredMaxUnits + 5*maxReq

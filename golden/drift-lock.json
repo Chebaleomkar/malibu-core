@@ -318,7 +318,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "841552380dae80fb8e3fbba50846c8080a9ae521f56d01d4432ada2f2338ae1a",
+      "spec_sha256": "94b3beff61a6e6d7f98e599b5c9ee08d3d5a62dd7f96a0aa34471eb9014bbb58",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "606a45a1ce9b527d6de189da85df4bddfe7bf6641f10821750a65af3dba8643e",
       "modeled_files": [

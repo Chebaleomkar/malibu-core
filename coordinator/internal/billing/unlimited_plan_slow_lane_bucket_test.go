@@ -167,12 +167,15 @@ func TestUnlimitedBucketColdTurnsSpendBurstThenWaitShortfall(t *testing.T) {
 // Test 3: back-to-back 133k-unit requests (500k uncached prompt + 8k output,
 // 60 s each) at the in-flight limit for a simulated 24 h never exceed
 // burst + pace * 24h + in-flight * 133k, at both paces, with 1 and 2 seats
-// and with 2 and 5 requests in flight per seat.
+// and with 2 and 5 requests in flight per seat (5 also at the 5-seat maximum).
 func TestUnlimitedBucketAbuseBoundedOver24h(t *testing.T) {
 	const reqUnits int64 = 133_000
 	for _, rate := range []int64{400_000, 200_000} {
-		for _, agents := range []int{1, 2} {
-			for _, perSeat := range []int{2, 5} {
+		for _, agents := range []int{1, 2, UnlimitedMaxAgents} {
+			for _, perSeat := range []int{2, config.MaxSlowLaneInflightPerSeat} {
+				if agents == UnlimitedMaxAgents && perSeat != config.MaxSlowLaneInflightPerSeat {
+					continue
+				}
 				t.Run(fmt.Sprintf("rate_%d_seats_%d_inflight_%d", rate, agents, perSeat), func(t *testing.T) {
 					store := openTestBillingStore(t)
 					cfg := bucketTestConfig(store, rate)
@@ -193,6 +196,7 @@ func TestUnlimitedBucketAbuseBoundedOver24h(t *testing.T) {
 					var open []openHold
 					var total int64
 					var admits int
+					var maxOpen int64
 					now := start
 					for seq := 0; now.Before(end); {
 						// Close everything due.
@@ -223,6 +227,7 @@ func TestUnlimitedBucketAbuseBoundedOver24h(t *testing.T) {
 							if int64(len(open)) > inflight {
 								t.Fatalf("%d open holds, in-flight limit %d", len(open), inflight)
 							}
+							maxOpen = max(maxOpen, int64(len(open)))
 						}
 						next := now.Add(retry)
 						for _, h := range open {
@@ -235,6 +240,11 @@ func TestUnlimitedBucketAbuseBoundedOver24h(t *testing.T) {
 					for _, h := range open {
 						closeUnlimitedTest(t, store, h.id, 500_000, 0, 8_000, h.closeAt)
 						total += reqUnits
+					}
+					// The in-flight limit is reached (while the moving average
+					// is still at the provisional floor), so it is exercised.
+					if maxOpen != inflight {
+						t.Fatalf("at most %d holds open at once, want the in-flight limit %d", maxOpen, inflight)
 					}
 					bound := bucketTestBurst*n + rate*n*24 + inflight*reqUnits
 					if total > bound {
@@ -817,13 +827,13 @@ func TestUnlimitedBucketFiveInflightPerSeat(t *testing.T) {
 			for i := 0; i < tc.admit; i++ {
 				mustAdmitBucket(t, store, acct, fmt.Sprintf("floor-%d", i), t1)
 			}
+			var pe *UnlimitedPaceError
 			if tc.admit == 5 {
-				if _, err := admitBucketTest(t, store, acct, "floor-over", t1); paceWait(t, err) != unlimitedSlowLaneBusyRetry {
-					t.Fatalf("balance %d: sixth admit %v, want busy wait", tc.bal, err)
+				if _, err := admitBucketTest(t, store, acct, "floor-over", t1); !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonSlowLaneInflight || pe.RetryAfter != unlimitedSlowLaneBusyRetry {
+					t.Fatalf("balance %d: sixth admit %v, want slow_lane_inflight busy wait", tc.bal, err)
 				}
 				continue
 			}
-			var pe *UnlimitedPaceError
 			if _, err := admitBucketTest(t, store, acct, "floor-over", t1); !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonSlowLaneProvisional || pe.RetryAfter != unlimitedSlowLaneBusyRetry {
 				t.Fatalf("balance %d (min %d): admit %d = %v, want slow_lane_provisional busy wait", tc.bal, cfg.SlowLaneProvisionalMinUnits, tc.admit+1, err)
 			}
@@ -851,4 +861,13 @@ func TestUnlimitedBucketFiveInflightPerSeat(t *testing.T) {
 		closeUnlimitedTest(t, store, holds[0].HoldID, 40_000, 40_000, 1_000, t1)
 		mustAdmitBucket(t, store, acct, "ewma-4", t1)
 	})
+}
+
+// The largest slow_lane_inflight_per_seat equals the Unlimited streams per
+// seat (config cannot import billing), so a change to one must change the
+// other.
+func TestSlowLaneInflightMaxMatchesSlotsPerSeat(t *testing.T) {
+	if config.MaxSlowLaneInflightPerSeat != UnlimitedSlotsPerSeat {
+		t.Fatalf("config.MaxSlowLaneInflightPerSeat = %d, UnlimitedSlotsPerSeat = %d", config.MaxSlowLaneInflightPerSeat, UnlimitedSlotsPerSeat)
+	}
 }

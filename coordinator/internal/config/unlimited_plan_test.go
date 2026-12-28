@@ -149,6 +149,12 @@ func TestValidateUnlimitedPlanSlowLaneBucket(t *testing.T) {
 		{"inflight 3", func(u *UnlimitedPlanConfig) { u.SlowLaneBurstUnits, u.SlowLaneInflightPerSeat = 1, 3 }, true},
 		{"inflight 5", func(u *UnlimitedPlanConfig) { u.SlowLaneBurstUnits, u.SlowLaneInflightPerSeat = 1, 5 }, true},
 		{"inflight 6", func(u *UnlimitedPlanConfig) { u.SlowLaneBurstUnits, u.SlowLaneInflightPerSeat = 1, 6 }, false},
+		{"inflight at max", func(u *UnlimitedPlanConfig) {
+			u.SlowLaneBurstUnits, u.SlowLaneInflightPerSeat = 1, MaxSlowLaneInflightPerSeat
+		}, true},
+		{"inflight above max", func(u *UnlimitedPlanConfig) {
+			u.SlowLaneBurstUnits, u.SlowLaneInflightPerSeat = 1, MaxSlowLaneInflightPerSeat+1
+		}, false},
 		{"inflight 2 without bucket", func(u *UnlimitedPlanConfig) { u.SlowLaneInflightPerSeat = 2 }, false},
 		{"inflight 5 without bucket", func(u *UnlimitedPlanConfig) { u.SlowLaneInflightPerSeat = 5 }, false},
 		{"provisional min 0", func(u *UnlimitedPlanConfig) { u.SlowLaneProvisionalMinUnits = 0 }, false},
