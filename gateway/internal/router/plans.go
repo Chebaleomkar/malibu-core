@@ -95,6 +95,9 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if route == "me" {
+		s.syncAccountIdentityAsync(validation.AccountID, false)
+	}
 	if route == "unlimited/busy-behavior" && method == http.MethodPut {
 		// Turning on PAYG overflow lets every key of the account spend
 		// credits: a restricted key (a budget, a model allowlist or a spend
