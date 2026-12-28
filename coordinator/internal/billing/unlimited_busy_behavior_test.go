@@ -563,3 +563,28 @@ func TestUnlimitedPaygOverflowCeilingBucketBoundary(t *testing.T) {
 		})
 	}
 }
+
+// TestUnlimitedPaygOverflowCeilingNoDailyAllowance: without a daily
+// allowance the slow lane is off, so a ceiling refusal is fast-lane and
+// overflows on payg_overflow alone.
+func TestUnlimitedPaygOverflowCeilingNoDailyAllowance(t *testing.T) {
+	store := openTestBillingStore(t)
+	cfg := slowLaneTestConfig(store)
+	cfg.FairUseUnitsPerDay = 0
+	store.SetUnlimitedPlanConfig(cfg)
+	t0 := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	const acct = "acct_ceiling_nodaily"
+	subscribeAgentsForTest(t, store, acct, 1, t0)
+	seedAdditionalPrepaidDeposit(t, store, acct, "nodaily-credits", 5_000_000, t0)
+	for i := 0; i < UnlimitedSlotsPerSeat*2; i++ {
+		h, err := admitOverflowTest(t, store, acct, fmt.Sprintf("req_fill_%d", i), slowLaneModel, true, false, t0)
+		if err != nil || !h.UnlimitedApplied || h.UnlimitedLane != UnlimitedLaneFast {
+			t.Fatalf("fill %d: %+v %v", i, h, err)
+		}
+	}
+	setBusyForTest(t, store, acct, UnlimitedBusyPaygOverflow, false, t0)
+	h, err := admitOverflowTest(t, store, acct, "req_ceiling", slowLaneModel, true, false, t0)
+	if err != nil || h.UnlimitedApplied || h.BillingMode != RoutedBillingModePaygOverflow {
+		t.Fatalf("want PAYG overflow (no daily allowance is fast lane): %+v %v", h, err)
+	}
+}

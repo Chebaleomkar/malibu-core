@@ -1169,6 +1169,27 @@ func (l unlimitedLimits) provisionalUnits(ewma int64) int64 {
 	return min(max(ewma, l.provMin), l.provMax)
 }
 
+// admitProvisionalUnits is the provisional charge of an incoming request on
+// the bucket: provisionalUnits, never above the request's own worst case
+// when that is known (incomingUnits > 0).
+func (l unlimitedLimits) admitProvisionalUnits(ewma, incomingUnits int64) int64 {
+	p := l.provisionalUnits(ewma)
+	if incomingUnits > 0 {
+		p = min(p, incomingUnits)
+	}
+	return p
+}
+
+// dailyBoundaryWait reports whether, inside the daily allowance, a request
+// waits for open holds to settle (UnlimitedPaceReasonDailyBoundaryOpenHold):
+// another hold is open and units (open holds' plus this request's: worst
+// cases on the legacy clock, provisional charges on the bucket) exceed what
+// is left of the allowance. One test for both admit paths and the ceiling's
+// lane hint.
+func (l unlimitedLimits) dailyBoundaryWait(openCount int, units, dailyUnits int64) bool {
+	return openCount > 0 && units > l.dailyUnits-dailyUnits
+}
+
 func satMul(a, b int64) int64 {
 	if a <= 0 || b <= 0 {
 		return 0
@@ -1556,21 +1577,19 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 		// lane would pace the request with the daily-boundary wait (the
 		// same test as the admit paths below: provisional charges on the
 		// bucket, worst case on the legacy clock).
+		// slowLaneOn implies dailyUnits > 0, so an account without a
+		// daily allowance is always fast, as below.
 		refused := UnlimitedAdmit{Lane: UnlimitedLaneFast}
 		if lim.slowLaneOn() {
 			slow := dailyUnits >= lim.dailyUnits
-			if !slow && openCount > 0 && lim.slowLaneBucketOn() {
+			if !slow && lim.slowLaneBucketOn() {
 				row, err := unlimitedPaceTx(ctx, conn, accountID)
 				if err != nil {
 					return UnlimitedAdmit{}, err
 				}
-				provisional := lim.provisionalUnits(row.ewma)
-				if incomingUnits > 0 {
-					provisional = min(provisional, incomingUnits)
-				}
-				slow = satAdd(provisionalOpen, provisional) > lim.dailyUnits-dailyUnits
-			} else if !slow && openCount > 0 {
-				slow = needed > lim.dailyUnits-dailyUnits
+				slow = lim.dailyBoundaryWait(openCount, satAdd(provisionalOpen, lim.admitProvisionalUnits(row.ewma, incomingUnits)), dailyUnits)
+			} else if !slow {
+				slow = lim.dailyBoundaryWait(openCount, needed, dailyUnits)
 			}
 			if slow {
 				refused.Lane = UnlimitedLaneSlow
@@ -1592,7 +1611,7 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 		// Wait for existing holds to settle if combined reserved + incoming
 		// worst-case exceeds remaining daily allowance, bounding burst
 		// overshoot to at most a single request across openCount == 0.
-		if openCount > 0 && needed > lim.dailyUnits-dailyUnits {
+		if lim.dailyBoundaryWait(openCount, needed, dailyUnits) {
 			return UnlimitedAdmit{}, &UnlimitedPaceError{
 				RetryAfter: unlimitedSlowLaneBusyRetry,
 				Reason:     UnlimitedPaceReasonDailyBoundaryOpenHold,
@@ -1647,12 +1666,9 @@ func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLim
 	if err != nil {
 		return UnlimitedAdmit{}, err
 	}
-	provisional := lim.provisionalUnits(row.ewma)
-	if incomingUnits > 0 {
-		provisional = min(provisional, incomingUnits)
-	}
+	provisional := lim.admitProvisionalUnits(row.ewma, incomingUnits)
 	if dailyUnits < lim.dailyUnits {
-		if openCount > 0 && satAdd(provisionalOpen, provisional) > lim.dailyUnits-dailyUnits {
+		if lim.dailyBoundaryWait(openCount, satAdd(provisionalOpen, provisional), dailyUnits) {
 			return UnlimitedAdmit{}, &UnlimitedPaceError{
 				RetryAfter: unlimitedSlowLaneBusyRetry,
 				Reason:     UnlimitedPaceReasonDailyBoundaryOpenHold,
