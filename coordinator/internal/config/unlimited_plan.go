@@ -95,6 +95,14 @@ type UnlimitedPlanConfig struct {
 // one hour at a 400k units/hour pace, per agent.
 const DefaultSlowLaneDeferredMaxUnits int64 = 400_000
 
+// MaxSlowLaneInflightPerSeat is the largest slow_lane_inflight_per_seat: the
+// Unlimited streams per seat (billing.UnlimitedSlotsPerSeat, mirrored by the
+// gateway), so slow-lane concurrency never exceeds full-speed concurrency.
+// The coordinator enforces it across all gateway replicas. A billing test
+// keeps it equal to billing.UnlimitedSlotsPerSeat (config cannot import
+// billing).
+const MaxSlowLaneInflightPerSeat = 5
+
 func DefaultUnlimitedPlanConfig() UnlimitedPlanConfig {
 	return UnlimitedPlanConfig{
 		SalesEnabled:              false,
@@ -164,9 +172,8 @@ func (c Config) validateUnlimitedPlan() error {
 	if u.SlowLaneBurstUnits < 0 || u.SlowLaneBurstUnits > 1_000_000_000_000 {
 		return fmt.Errorf("unlimited_plan.slow_lane_burst_units must be in [0, 1000000000000]")
 	}
-	// The gateway runs at most 2 Unlimited requests per seat at once.
-	if u.SlowLaneInflightPerSeat < 1 || u.SlowLaneInflightPerSeat > 2 {
-		return fmt.Errorf("unlimited_plan.slow_lane_inflight_per_seat must be in [1, 2]")
+	if u.SlowLaneInflightPerSeat < 1 || u.SlowLaneInflightPerSeat > MaxSlowLaneInflightPerSeat {
+		return fmt.Errorf("unlimited_plan.slow_lane_inflight_per_seat must be in [1, %d]", MaxSlowLaneInflightPerSeat)
 	}
 	if u.SlowLaneInflightPerSeat > 1 && u.SlowLaneBurstUnits == 0 {
 		return fmt.Errorf("unlimited_plan.slow_lane_inflight_per_seat above 1 needs slow_lane_burst_units > 0")

@@ -166,84 +166,99 @@ func TestUnlimitedBucketColdTurnsSpendBurstThenWaitShortfall(t *testing.T) {
 
 // Test 3: back-to-back 133k-unit requests (500k uncached prompt + 8k output,
 // 60 s each) at the in-flight limit for a simulated 24 h never exceed
-// burst + pace * 24h + in-flight * 133k, at both paces and with 1 and 2 seats.
+// burst + pace * 24h + in-flight * 133k, at both paces, with 1 and 2 seats
+// and with 2 and 5 requests in flight per seat (5 also at the 5-seat maximum).
 func TestUnlimitedBucketAbuseBoundedOver24h(t *testing.T) {
 	const reqUnits int64 = 133_000
 	for _, rate := range []int64{400_000, 200_000} {
-		for _, agents := range []int{1, 2} {
-			t.Run(fmt.Sprintf("rate_%d_seats_%d", rate, agents), func(t *testing.T) {
-				store := openTestBillingStore(t)
-				bucketTestConfig(store, rate)
-				t0 := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
-				acct := fmt.Sprintf("acct_abuse_%d_%d", rate, agents)
-				enterBucketSlowLane(t, store, acct, agents, t0)
-				n := int64(agents)
-				inflight := int64(2 * agents)
-				start := t0.Add(time.Second)
-				end := start.Add(24 * time.Hour)
+		for _, agents := range []int{1, 2, UnlimitedMaxAgents} {
+			for _, perSeat := range []int{2, config.MaxSlowLaneInflightPerSeat} {
+				if agents == UnlimitedMaxAgents && perSeat != config.MaxSlowLaneInflightPerSeat {
+					continue
+				}
+				t.Run(fmt.Sprintf("rate_%d_seats_%d_inflight_%d", rate, agents, perSeat), func(t *testing.T) {
+					store := openTestBillingStore(t)
+					cfg := bucketTestConfig(store, rate)
+					cfg.SlowLaneInflightPerSeat = perSeat
+					store.SetUnlimitedPlanConfig(cfg)
+					t0 := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+					acct := fmt.Sprintf("acct_abuse_%d_%d_%d", rate, agents, perSeat)
+					enterBucketSlowLane(t, store, acct, agents, t0)
+					n := int64(agents)
+					inflight := int64(perSeat * agents)
+					start := t0.Add(time.Second)
+					end := start.Add(24 * time.Hour)
 
-				type openHold struct {
-					id      string
-					closeAt time.Time
-				}
-				var open []openHold
-				var total int64
-				var admits int
-				now := start
-				for seq := 0; now.Before(end); {
-					// Close everything due.
-					kept := open[:0]
+					type openHold struct {
+						id      string
+						closeAt time.Time
+					}
+					var open []openHold
+					var total int64
+					var admits int
+					var maxOpen int64
+					now := start
+					for seq := 0; now.Before(end); {
+						// Close everything due.
+						kept := open[:0]
+						for _, h := range open {
+							if !h.closeAt.After(now) {
+								closeUnlimitedTest(t, store, h.id, 500_000, 0, 8_000, h.closeAt)
+								total += reqUnits
+							} else {
+								kept = append(kept, h)
+							}
+						}
+						open = kept
+						// Admit as many as the coordinator allows.
+						var retry time.Duration
+						for {
+							seq++
+							h, err := admitBucketTest(t, store, acct, fmt.Sprintf("abuse-%d", seq), now)
+							if err != nil {
+								retry = paceWait(t, err)
+								break
+							}
+							if !h.UnlimitedApplied {
+								t.Fatalf("abuse admit not under the plan: %+v", h)
+							}
+							admits++
+							open = append(open, openHold{h.HoldID, now.Add(time.Minute)})
+							if int64(len(open)) > inflight {
+								t.Fatalf("%d open holds, in-flight limit %d", len(open), inflight)
+							}
+							maxOpen = max(maxOpen, int64(len(open)))
+						}
+						next := now.Add(retry)
+						for _, h := range open {
+							if h.closeAt.Before(next) {
+								next = h.closeAt
+							}
+						}
+						now = next
+					}
 					for _, h := range open {
-						if !h.closeAt.After(now) {
-							closeUnlimitedTest(t, store, h.id, 500_000, 0, 8_000, h.closeAt)
-							total += reqUnits
-						} else {
-							kept = append(kept, h)
-						}
+						closeUnlimitedTest(t, store, h.id, 500_000, 0, 8_000, h.closeAt)
+						total += reqUnits
 					}
-					open = kept
-					// Admit as many as the coordinator allows.
-					var retry time.Duration
-					for {
-						seq++
-						h, err := admitBucketTest(t, store, acct, fmt.Sprintf("abuse-%d", seq), now)
-						if err != nil {
-							retry = paceWait(t, err)
-							break
-						}
-						if !h.UnlimitedApplied {
-							t.Fatalf("abuse admit not under the plan: %+v", h)
-						}
-						admits++
-						open = append(open, openHold{h.HoldID, now.Add(time.Minute)})
-						if int64(len(open)) > inflight {
-							t.Fatalf("%d open holds, in-flight limit %d", len(open), inflight)
-						}
+					// The in-flight limit is reached (while the moving average
+					// is still at the provisional floor), so it is exercised.
+					if maxOpen != inflight {
+						t.Fatalf("at most %d holds open at once, want the in-flight limit %d", maxOpen, inflight)
 					}
-					next := now.Add(retry)
-					for _, h := range open {
-						if h.closeAt.Before(next) {
-							next = h.closeAt
-						}
+					bound := bucketTestBurst*n + rate*n*24 + inflight*reqUnits
+					if total > bound {
+						t.Fatalf("abuse settled %d units in 24h, bound %d", total, bound)
 					}
-					now = next
-				}
-				for _, h := range open {
-					closeUnlimitedTest(t, store, h.id, 500_000, 0, 8_000, h.closeAt)
-					total += reqUnits
-				}
-				bound := bucketTestBurst*n + rate*n*24 + inflight*reqUnits
-				if total > bound {
-					t.Fatalf("abuse settled %d units in 24h, bound %d", total, bound)
-				}
-				// The attacker does get the pace: the test drives real load.
-				if floor := rate * n * 24 * 9 / 10; total < floor {
-					t.Fatalf("abuse settled only %d units, want at least %d (admits %d)", total, floor, admits)
-				}
-				if r := readPaceRow(t, store, acct); r.balance > 0 && total > rate*n*24 {
-					t.Fatalf("throughput above the pace with a positive balance: %+v total %d", r, total)
-				}
-			})
+					// The attacker does get the pace: the test drives real load.
+					if floor := rate * n * 24 * 9 / 10; total < floor {
+						t.Fatalf("abuse settled only %d units, want at least %d (admits %d)", total, floor, admits)
+					}
+					if r := readPaceRow(t, store, acct); r.balance > 0 && total > rate*n*24 {
+						t.Fatalf("throughput above the pace with a positive balance: %+v total %d", r, total)
+					}
+				})
+			}
 		}
 	}
 }
@@ -727,5 +742,132 @@ func TestUnlimitedBucketClampedProvisionalDebtAccounting(t *testing.T) {
 	after := readPaceRow(t, store, "acct_slow_clamp")
 	if after.balance != before.balance-500 {
 		t.Fatalf("slow-lane balance = %d, want %d (exact 500-unit debit)", after.balance, before.balance-500)
+	}
+}
+
+// setBucketForTest puts accountID's bucket at balance bal with moving
+// average ewma as of now, with no deferred debt and no clock debt.
+func setBucketForTest(t *testing.T, store *Store, accountID string, bal, ewma int64, now time.Time) {
+	t.Helper()
+	if _, err := store.db.ExecContext(context.Background(), `
+UPDATE unlimited_pace
+   SET next_admit_ms = 0, balance_units = ?, updated_ms = ?, ewma_units = ?, mirror_next_ms = 0, deferred_units = 0
+ WHERE account_id = ?`, bal, now.UnixMilli(), ewma, accountID); err != nil {
+		t.Fatalf("seed unlimited_pace %s: %v", accountID, err)
+	}
+}
+
+// Issue #678: with slow_lane_inflight_per_seat = 5, up to 5 x agents small
+// or cached turns run at once in the slow lane; the next one gets the 2 s
+// busy wait (slow_lane_inflight), and the open provisional charges, not the
+// in-flight limit, are what bound concurrency when the balance is low.
+func TestUnlimitedBucketFiveInflightPerSeat(t *testing.T) {
+	newStore := func(t *testing.T) (*Store, config.UnlimitedPlanConfig) {
+		store := openTestBillingStore(t)
+		cfg := bucketTestConfig(store, 400_000)
+		cfg.SlowLaneInflightPerSeat = 5
+		store.SetUnlimitedPlanConfig(cfg)
+		return store, cfg
+	}
+	t0 := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Minute)
+
+	for _, agents := range []int{1, 2} {
+		t.Run(fmt.Sprintf("seats_%d_full_bucket", agents), func(t *testing.T) {
+			store, cfg := newStore(t)
+			acct := fmt.Sprintf("acct_five_%d", agents)
+			enterBucketSlowLane(t, store, acct, agents, t0)
+			burst := cfg.SlowLaneBurstUnits * int64(agents)
+			// Small or cached turns: a moving average under the provisional
+			// floor, so each hold reserves slow_lane_provisional_min_units.
+			setBucketForTest(t, store, acct, burst, 1_000, t1)
+			limit := 5 * agents
+			var holds []RoutedHold
+			for i := 0; i < limit; i++ {
+				h := mustAdmitBucket(t, store, acct, fmt.Sprintf("five-%d", i), t1)
+				if h.UnlimitedLane != UnlimitedLaneSlow {
+					t.Fatalf("hold %d lane %q, want slow", i, h.UnlimitedLane)
+				}
+				if p := holdProvisional(t, store, h.HoldID); p != cfg.SlowLaneProvisionalMinUnits {
+					t.Fatalf("hold %d provisional %d, want the %d floor", i, p, cfg.SlowLaneProvisionalMinUnits)
+				}
+				holds = append(holds, h)
+			}
+			var pe *UnlimitedPaceError
+			_, err := admitBucketTest(t, store, acct, "five-over", t1)
+			if !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonSlowLaneInflight || pe.RetryAfter != unlimitedSlowLaneBusyRetry {
+				t.Fatalf("admit %d with %d open: %v, want slow_lane_inflight busy wait", limit+1, limit, err)
+			}
+			// Each close settles its real units; the provisional charges
+			// are released, never taken from the balance.
+			for _, h := range holds {
+				closeUnlimitedTest(t, store, h.HoldID, 0, 0, 3_000, t1)
+			}
+			if r := readPaceRow(t, store, acct); r.balance != burst-int64(limit)*3_000 {
+				t.Fatalf("balance after %d closes of 3000 = %d, want %d", limit, r.balance, burst-int64(limit)*3_000)
+			}
+			for i := 0; i < limit; i++ {
+				mustAdmitBucket(t, store, acct, fmt.Sprintf("five-again-%d", i), t1)
+			}
+		})
+	}
+
+	// avail = balance - sum(open provisional) excludes the incoming request's
+	// own charge, so the n-th concurrent turn is admitted while the n-1 open
+	// charges are below the balance: 5 floor-sized turns need balance > 16k.
+	t.Run("provisional_floor_boundary", func(t *testing.T) {
+		for _, tc := range []struct {
+			bal   int64
+			admit int
+		}{{16_001, 5}, {16_000, 4}, {12_001, 4}, {4_001, 2}, {1, 1}} {
+			store, cfg := newStore(t)
+			acct := fmt.Sprintf("acct_five_floor_%d", tc.bal)
+			enterBucketSlowLane(t, store, acct, 1, t0)
+			setBucketForTest(t, store, acct, tc.bal, 0, t1)
+			for i := 0; i < tc.admit; i++ {
+				mustAdmitBucket(t, store, acct, fmt.Sprintf("floor-%d", i), t1)
+			}
+			var pe *UnlimitedPaceError
+			if tc.admit == 5 {
+				if _, err := admitBucketTest(t, store, acct, "floor-over", t1); !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonSlowLaneInflight || pe.RetryAfter != unlimitedSlowLaneBusyRetry {
+					t.Fatalf("balance %d: sixth admit %v, want slow_lane_inflight busy wait", tc.bal, err)
+				}
+				continue
+			}
+			if _, err := admitBucketTest(t, store, acct, "floor-over", t1); !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonSlowLaneProvisional || pe.RetryAfter != unlimitedSlowLaneBusyRetry {
+				t.Fatalf("balance %d (min %d): admit %d = %v, want slow_lane_provisional busy wait", tc.bal, cfg.SlowLaneProvisionalMinUnits, tc.admit+1, err)
+			}
+		}
+	})
+
+	// Larger average turns reserve more, so fewer run at once on the same
+	// balance: a 30k average fits 4 on a full 100k bucket (open 90k < 100k
+	// before the 4th), and the 5th waits on provisional charges, not on the
+	// in-flight limit. A close releases its charge and admits the next.
+	t.Run("larger_average_limits_concurrency", func(t *testing.T) {
+		store, _ := newStore(t)
+		acct := "acct_five_ewma"
+		enterBucketSlowLane(t, store, acct, 1, t0)
+		setBucketForTest(t, store, acct, bucketTestBurst, 30_000, t1)
+		var holds []RoutedHold
+		for i := 0; i < 4; i++ {
+			holds = append(holds, mustAdmitBucket(t, store, acct, fmt.Sprintf("ewma-%d", i), t1))
+		}
+		var pe *UnlimitedPaceError
+		if _, err := admitBucketTest(t, store, acct, "ewma-4", t1); !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonSlowLaneProvisional {
+			t.Fatalf("5th admit with 120k provisional open on 100k: %v, want slow_lane_provisional", err)
+		}
+		// A small cached close: 40k cached prompt (200 units) + 1k output.
+		closeUnlimitedTest(t, store, holds[0].HoldID, 40_000, 40_000, 1_000, t1)
+		mustAdmitBucket(t, store, acct, "ewma-4", t1)
+	})
+}
+
+// The largest slow_lane_inflight_per_seat equals the Unlimited streams per
+// seat (config cannot import billing), so a change to one must change the
+// other.
+func TestSlowLaneInflightMaxMatchesSlotsPerSeat(t *testing.T) {
+	if config.MaxSlowLaneInflightPerSeat != UnlimitedSlotsPerSeat {
+		t.Fatalf("config.MaxSlowLaneInflightPerSeat = %d, UnlimitedSlotsPerSeat = %d", config.MaxSlowLaneInflightPerSeat, UnlimitedSlotsPerSeat)
 	}
 }
