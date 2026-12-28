@@ -96,10 +96,11 @@ type UnlimitedPlanConfig struct {
 const DefaultSlowLaneDeferredMaxUnits int64 = 400_000
 
 // MaxSlowLaneInflightPerSeat is the largest slow_lane_inflight_per_seat: the
-// Unlimited streams per seat (billing.UnlimitedSlotsPerSeat, the gateway's
-// unlimitedSlotsPerSeat), so slow-lane concurrency never exceeds full-speed
-// concurrency. The coordinator enforces it across all gateway replicas.
-// A billing test keeps the two equal (config cannot import billing).
+// Unlimited streams per seat (billing.UnlimitedSlotsPerSeat, mirrored by the
+// gateway), so slow-lane concurrency never exceeds full-speed concurrency.
+// The coordinator enforces it across all gateway replicas. A billing test
+// keeps it equal to billing.UnlimitedSlotsPerSeat (config cannot import
+// billing).
 const MaxSlowLaneInflightPerSeat = 5
 
 func DefaultUnlimitedPlanConfig() UnlimitedPlanConfig {
