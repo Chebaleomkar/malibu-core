@@ -16,8 +16,9 @@ import (
 //     unchanged.
 //   - fail_fast: the account default of X-Wait-For-Slot: false.
 //   - payg_overflow: the gateway asks the coordinator for an overflow admit
-//     (unlimited_overflow) so a covered request refused for busy slots (or
-//     slow-lane pacing with slow_lane_overflow) is admitted as an ordinary
+//     (unlimited_overflow) so a covered request refused for busy slots
+//     outside the slow lane (or, with slow_lane_overflow, slow-lane pacing
+//     or busy slots in the slow lane) is admitted as an ordinary
 //     prepaid hold on the same key, labelled X-Malibu-Billing-Mode:
 //     payg_overflow. The coordinator decides from the stored setting; when
 //     the balance cannot cover it the refusal stays a 429.
@@ -168,7 +169,9 @@ func (s *Server) noteUnlimitedBusyFromAdmit(accountID string, resp routedBilling
 // to the plan on the model, it also takes a gateway Unlimited slot now,
 // without waiting, before the admit: release is that slot (the caller hands
 // it to the plan request or releases it), and slotsFull reports that none
-// was free, so the coordinator admits the request as a PAYG overflow. The
+// was free, so the coordinator admits the request as a PAYG overflow (in
+// the slow lane only with slow_lane_overflow; otherwise its plan admit
+// stands and the request waits for a slot as under wait). The
 // slot is taken before the admit because a request id can be admitted only
 // once: a plan hold cannot be traded for an overflow hold afterwards.
 func (s *Server) unlimitedOverflowAdmit(r *http.Request, accountID, model string) (overflow, slotsFull bool, release func(), remaining int) {

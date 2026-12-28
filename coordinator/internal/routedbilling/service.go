@@ -359,8 +359,9 @@ type admitRequest struct {
 	CacheWrite bool `json:"cache_write,omitempty"`
 	// UnlimitedOverflow says the request has no X-Wait-For-Slot header, so
 	// the account's Unlimited busy behavior applies to it: with
-	// payg_overflow, a covered request refused for busy slots (or slow-lane
-	// pacing with slow_lane_overflow) is admitted as an ordinary prepaid
+	// payg_overflow, a covered request refused for busy slots outside the
+	// slow lane (or, with slow_lane_overflow, slow-lane pacing or busy slots
+	// in the slow lane) is admitted as an ordinary prepaid
 	// hold (billing_mode payg_overflow). Ignored on late admit.
 	UnlimitedOverflow bool `json:"unlimited_overflow,omitempty"`
 	// UnlimitedSlotsFull says the gateway's Unlimited slots for the account

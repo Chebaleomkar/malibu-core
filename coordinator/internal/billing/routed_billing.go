@@ -917,17 +917,24 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					return err
 				}
 			}
+			// A pacing refusal (including the daily-boundary open-hold wait
+			// inside the allowance) follows slow_lane_overflow, as before.
+			// Busy slots count as slow-lane when the request is in the slow
+			// lane: an admit's lane, or a ceiling refusal's lane hint.
+			slowLane := unlimited.Lane == UnlimitedLaneSlow
 			switch {
 			case uerr != nil:
 				// Busy slots or slow-lane pacing: the account's busy
 				// behavior decides whether a request without
 				// X-Wait-For-Slot overflows onto PAYG.
-				if !in.UnlimitedOverflow || !busy.overflowFor(slotsBusy) {
+				if !in.UnlimitedOverflow || !busy.overflowFor(!slotsBusy || slowLane) {
 					return &UnlimitedBusyError{Cause: uerr, BusyBehavior: busy.BusyBehavior}
 				}
 				overflowCause, paygOverflow = uerr, true
-			case unlimited.Applied && in.UnlimitedOverflow && in.UnlimitedSlotsFull && busy.overflowFor(true):
-				// The gateway's slots for the account are all taken.
+			case unlimited.Applied && in.UnlimitedOverflow && in.UnlimitedSlotsFull && busy.overflowFor(slowLane):
+				// The gateway's slots for the account are all taken. In the
+				// slow lane without slow_lane_overflow the plan admit stands
+				// and the gateway waits for a slot as under wait.
 				overflowCause, paygOverflow = ErrUnlimitedSlotsBusy, true
 			}
 			if paygOverflow {

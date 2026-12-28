@@ -271,7 +271,9 @@ const (
 type UnlimitedAdmit struct {
 	Applied bool
 	Agents  int
-	// Lane is UnlimitedLaneFast or UnlimitedLaneSlow when Applied.
+	// Lane is UnlimitedLaneFast or UnlimitedLaneSlow when Applied. With
+	// ErrUnlimitedSlotsBusy (Applied false) it is the lane the refused
+	// request is in, for the I.17 overflow rule; empty on other refusals.
 	Lane string
 	// DailyResetMs: see UnlimitedStatus.DailyResetUTC (0 when unknown).
 	DailyResetMs int64
@@ -1438,7 +1440,9 @@ func (l unlimitedLimits) clearMs(nowMs int64, b unlimitedBucket, rate int64) int
 //     billed like any prepaid routed request.
 //   - With slow lane off and daily allowance used up: not applied (billed at
 //     normal rates).
-//   - Open unlimited holds at twice the agents' slots: ErrUnlimitedSlotsBusy.
+//   - Open unlimited holds at twice the agents' slots: ErrUnlimitedSlotsBusy
+//     (the returned Lane says whether the slow lane would carry or pace the
+//     request).
 //   - Rolling 24h usage below the daily allowance: applied at full speed (one
 //     request may finish past the allowance; that overshoot is paced).
 //   - Otherwise, with the slow lane on: applied once the pacing clock allows,
@@ -1546,7 +1550,33 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 	// multiple gateway replicas.
 	slots := cur.agents * UnlimitedSlotsPerSeat
 	if openCount >= slots*2 {
-		return UnlimitedAdmit{}, ErrUnlimitedSlotsBusy
+		// The refusal carries the lane the request is in (nothing else),
+		// so the I.17 overflow rule can tell a slow-lane refusal: past the
+		// daily allowance, or inside it where below the ceiling the slow
+		// lane would pace the request with the daily-boundary wait (the
+		// same test as the admit paths below: provisional charges on the
+		// bucket, worst case on the legacy clock).
+		refused := UnlimitedAdmit{Lane: UnlimitedLaneFast}
+		if lim.slowLaneOn() {
+			slow := dailyUnits >= lim.dailyUnits
+			if !slow && openCount > 0 && lim.slowLaneBucketOn() {
+				row, err := unlimitedPaceTx(ctx, conn, accountID)
+				if err != nil {
+					return UnlimitedAdmit{}, err
+				}
+				provisional := lim.provisionalUnits(row.ewma)
+				if incomingUnits > 0 {
+					provisional = min(provisional, incomingUnits)
+				}
+				slow = satAdd(provisionalOpen, provisional) > lim.dailyUnits-dailyUnits
+			} else if !slow && openCount > 0 {
+				slow = needed > lim.dailyUnits-dailyUnits
+			}
+			if slow {
+				refused.Lane = UnlimitedLaneSlow
+			}
+		}
+		return refused, ErrUnlimitedSlotsBusy
 	}
 	fast := UnlimitedAdmit{Applied: true, Agents: cur.agents, Lane: UnlimitedLaneFast, DailyResetMs: resetMs}
 	if lim.dailyUnits == 0 || dailyUnits < lim.dailyUnits {
