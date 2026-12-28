@@ -620,3 +620,151 @@ ON CONFLICT(account_id) DO UPDATE SET
 		closeUnlimitedTest(t, store, h1.HoldID, 0, 0, 100, t1.Add(2*time.Second))
 	})
 }
+
+// Issue #678: with slow_lane_inflight_per_seat = 5 under deferred-debt
+// spreading, a paced account (balance near 0, deferred debt within the
+// limit) still runs 5 turns at once; the 6th gets the in-flight busy wait;
+// deferred debt plus open provisional charges past slow_lane_deferred_max_units
+// blocks earlier than the in-flight limit; closes conserve every unit; and
+// sustained 5-wide heavy load over 24 h stays within
+// burst + pace x 24h + deferred max + 5 x the largest request.
+func TestUnlimitedDeferFiveInflightPerSeat(t *testing.T) {
+	const rate int64 = 400_000
+	newStore := func(t *testing.T) (*Store, config.UnlimitedPlanConfig) {
+		store := openTestBillingStore(t)
+		cfg := bucketTestConfig(store, rate)
+		cfg.SlowLaneInflightPerSeat = 5
+		cfg.SlowLaneCloseDebitCapS = 120
+		cfg.SlowLaneDeferredMaxUnits = 1_200_000
+		store.SetUnlimitedPlanConfig(cfg)
+		return store, cfg
+	}
+	seed := func(t *testing.T, store *Store, acct string, deferred, ewma int64, now time.Time) {
+		t.Helper()
+		if _, err := store.db.ExecContext(context.Background(), `
+UPDATE unlimited_pace
+   SET next_admit_ms = 0, balance_units = 1, updated_ms = ?, ewma_units = ?, mirror_next_ms = 0, deferred_units = ?
+ WHERE account_id = ?`, now.UnixMilli(), ewma, deferred, acct); err != nil {
+			t.Fatalf("seed unlimited_pace: %v", err)
+		}
+	}
+	t0 := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Minute)
+
+	t.Run("five_admitted_sixth_busy_and_conserved", func(t *testing.T) {
+		store, cfg := newStore(t)
+		acct := "acct_defer_five"
+		enterBucketSlowLane(t, store, acct, 1, t0)
+		seed(t, store, acct, 200_000, 40_000, t1)
+		var holds []RoutedHold
+		for i := 0; i < 5; i++ {
+			// 200k deferred + up to 160k open provisional <= 1.2M.
+			holds = append(holds, mustAdmitBucket(t, store, acct, fmt.Sprintf("turn-%d", i), t1.Add(time.Duration(i)*100*time.Millisecond)))
+		}
+		var pe *UnlimitedPaceError
+		if _, err := admitBucketTest(t, store, acct, "turn-5", t1.Add(time.Second)); !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonSlowLaneInflight || pe.RetryAfter != unlimitedSlowLaneBusyRetry {
+			t.Fatalf("6th admit with 5 open: %v, want slow_lane_inflight busy wait", err)
+		}
+		lim := unlimitedLimitsFor(cfg, 1)
+		tClose := t1.Add(3 * time.Second)
+		before := int64(1) - 200_000 + unlimitedRefillUnits(3_000, rate)
+		for _, h := range holds {
+			closeUnlimitedTest(t, store, h.HoldID, 0, 0, 50_000, tClose)
+		}
+		r := readPaceRow(t, store, acct)
+		d := readDeferred(t, store, acct)
+		if got := r.balance - d; got != before-5*50_000 {
+			t.Fatalf("conservation after 5 closes: bal(%d)-deferred(%d)=%d, want %d", r.balance, d, got, before-5*50_000)
+		}
+		if c := lim.closeCapUnits(rate); r.balance < -c {
+			t.Fatalf("balance %d below -closeCapUnits %d", r.balance, -c)
+		}
+	})
+
+	// 1.09M deferred: turns 1-3 fit (1.09M + 80k <= 1.2M before the 3rd),
+	// the 4th would make 1.09M + 120k > 1.2M, so it waits on the provisional
+	// charges even though only 3 of 5 slots are taken.
+	t.Run("deferred_limit_binds_before_inflight", func(t *testing.T) {
+		store, _ := newStore(t)
+		acct := "acct_defer_five_limit"
+		enterBucketSlowLane(t, store, acct, 1, t0)
+		seed(t, store, acct, 1_090_000, 40_000, t1)
+		var holds []RoutedHold
+		for i := 0; i < 3; i++ {
+			holds = append(holds, mustAdmitBucket(t, store, acct, fmt.Sprintf("lim-%d", i), t1))
+		}
+		var pe *UnlimitedPaceError
+		if _, err := admitBucketTest(t, store, acct, "lim-3", t1); !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonSlowLaneProvisional || pe.RetryAfter != unlimitedSlowLaneBusyRetry {
+			t.Fatalf("4th admit at deferred 1.09M + 120k open: %v, want slow_lane_provisional busy wait", err)
+		}
+		for _, h := range holds {
+			closeUnlimitedTest(t, store, h.HoldID, 0, 0, 100, t1.Add(time.Second))
+		}
+	})
+
+	t.Run("sustained_24h_bounded", func(t *testing.T) {
+		const maxReq int64 = 168_000
+		store, cfg := newStore(t)
+		acct := "acct_defer_five_24h"
+		enterBucketSlowLane(t, store, acct, 1, t0)
+		type openH struct {
+			id      string
+			closeAt time.Time
+		}
+		var open []openH
+		var total int64
+		maxOpen := 0
+		now := t0.Add(time.Second)
+		end := now.Add(24 * time.Hour)
+		for seq := 0; now.Before(end); {
+			kept := open[:0]
+			for _, h := range open {
+				if !h.closeAt.After(now) {
+					closeUnlimitedTest(t, store, h.id, 672_000, 0, 0, h.closeAt)
+					total += maxReq
+				} else {
+					kept = append(kept, h)
+				}
+			}
+			open = kept
+			var retry time.Duration
+			for {
+				seq++
+				h, err := admitBucketTest(t, store, acct, fmt.Sprintf("s-%d", seq), now)
+				if err != nil {
+					retry = paceWait(t, err)
+					break
+				}
+				open = append(open, openH{id: h.HoldID, closeAt: now.Add(30 * time.Second)})
+				if len(open) > 5 {
+					t.Fatalf("%d open holds, in-flight limit 5", len(open))
+				}
+				maxOpen = max(maxOpen, len(open))
+			}
+			next := now.Add(retry)
+			for _, h := range open {
+				if h.closeAt.Before(next) {
+					next = h.closeAt
+				}
+			}
+			now = next
+			if next.After(end) {
+				now = end
+			}
+		}
+		for _, h := range open {
+			closeUnlimitedTest(t, store, h.id, 672_000, 0, 0, end)
+			total += maxReq
+		}
+		bound := cfg.SlowLaneBurstUnits + rate*24 + cfg.SlowLaneDeferredMaxUnits + 5*maxReq
+		if total > bound {
+			t.Fatalf("24h settled %d exceeds bound %d", total, bound)
+		}
+		if floor := rate * 24 * 9 / 10; total < floor {
+			t.Fatalf("24h settled only %d, want at least %d (the test must drive real load)", total, floor)
+		}
+		if maxOpen != 5 {
+			t.Fatalf("at most %d ran at once, want the in-flight limit 5 reached", maxOpen)
+		}
+	})
+}
