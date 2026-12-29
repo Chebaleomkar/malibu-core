@@ -24,8 +24,9 @@
 #     recreates through peer-key-init -> gateway; after a full CVM reboot or
 #     simultaneous netns+gateway stop, re-run `docker compose up` to repopulate
 #     the tmpfs seed).
-#   - Replicates gateway.db, seller-market.db, and C1 Caddy TLS storage from
-#     the primary over peer mTLS.
+#   - Replicates gateway.db and C1 Caddy TLS storage from the primary over
+#     peer mTLS (seller-market.db is retired via
+#     MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES).
 
 name: malibu-tee-standby
 
@@ -112,16 +113,7 @@ x-malibu-templates:
         - https://www.malibu.tech
 
     seller_marketplace:
-      enabled: true
-      db_path: /var/lib/malibu-gateway/seller-market.db
-      proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL
-      self_serve: false
-      partner_accounts: env:MALIBU_SELLER_PARTNER_ACCOUNTS
-      max_discount_percent: 95
-      open_daily_ceiling_usd:
-        new: 25
-        established: 150
-        trusted: 0
+      enabled: false
 
     notifications:
       enabled: true
@@ -434,9 +426,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 76d6361eb88ad8ce742f9b18ccc9863793b70d35
-    # image-inputs-id: 3057a96dff82d35a087cec31dc1b87b2c6c7e687d63a9b740a874545677e016f
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:08e4d529c0e50ef144467ba5fe1fc06b138898e97c13d96b8de65f3a90ce5877
+    # image-source-commit: d5f8acba6d4b111ddd96cb123dbe30fff10c5bf3
+    # image-inputs-id: 6cd4fd1aabb1f264397e6e10b505d0a02976748922f9be2c825a5b22ac4e8ef4
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:572937667262aa85d2ebddc89a9059d6c7bedd335b63f179938bc17f91c3380a
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -459,6 +451,7 @@ services:
       MACPROVIDER_GATEWAY_STANDBY_LISTEN: "172.30.251.3:9443"
       MACPROVIDER_GATEWAY_CADDY_DATA_DIR: "/var/lib/malibu-caddy-data"
       MACPROVIDER_GATEWAY_REPLICATION_INTERVAL_SECONDS: "30"
+      MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES: "seller"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:?required}
       GATEWAY_REPLICATION_KEY: ${GATEWAY_REPLICATION_KEY:?required}
@@ -483,10 +476,6 @@ services:
       MALIBU_EMAIL_UNSUBSCRIBE_SECRET: ${MALIBU_EMAIL_UNSUBSCRIBE_SECRET:?required}
       MALIBU_MEDIA_IMAGE_API_KEY: ${MALIBU_MEDIA_IMAGE_API_KEY:?required}
       MALIBU_MEDIA_VIDEO_API_KEY: ${MALIBU_MEDIA_VIDEO_API_KEY:?required}
-      MALIBU_SELLER_VAULT_KEK: ${MALIBU_SELLER_VAULT_KEK:?required}
-      MALIBU_SELLER_VAULT_FINGERPRINT_KEK: ${MALIBU_SELLER_VAULT_FINGERPRINT_KEK:?required}
-      MALIBU_SELLER_EGRESS_PROXY_URL: ${MALIBU_SELLER_EGRESS_PROXY_URL:?required}
-      MALIBU_SELLER_PARTNER_ACCOUNTS: ${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}
       MALIBU_SUPPORT_WEBHOOK_URL: ${MALIBU_SUPPORT_WEBHOOK_URL:?required}
       MALIBU_SUPPORT_WEBHOOK_SECRET: ${MALIBU_SUPPORT_WEBHOOK_SECRET:?required}
       MALIBU_SUPPORT_AGENT_TOKEN: ${MALIBU_SUPPORT_AGENT_TOKEN:?required}
