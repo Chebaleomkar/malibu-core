@@ -3483,6 +3483,44 @@ func routedUpstreamFaultOutcome(outcome string) string {
 	}
 }
 
+// isPrepaidObservedDisconnectReason reports whether a UseBound close reason is
+// eligible for observed-estimate settlement on prepaid holds.
+func isPrepaidObservedDisconnectReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "client_disconnect_without_usage", "client_disconnect_after_dispatch":
+		return true
+	default:
+		return false
+	}
+}
+
+// routedPromptEstimateForPrepaidDisconnect estimates prompt tokens for prepaid
+// observed-disconnect closes using the upper-bound weight table so rare UTF-8,
+// punctuation, and long-context prefill tier cliffs are never undercounted.
+func routedPromptEstimateForPrepaidDisconnect(upstreamBody []byte, promptBound int64, modelCfg config.RouterBackendModelConfig) int64 {
+	return routedPromptEstimateWithWeights(upstreamBody, promptBound, modelCfg, promptTokenUpperWeights)
+}
+
+// probeObservedCompTokens estimates completion tokens already buffered during a
+// streaming pre-token probe before a client disconnect.
+func probeObservedCompTokens(probe routedPreTokenProbeResult, maxOutput int64) int64 {
+	if probe.overOutputCap {
+		return max(maxOutput, 0)
+	}
+	var bytesTotal, milliTotal int64
+	for _, ch := range probe.bufferedChunks {
+		b, m := routedTextMetricsWithWeights(ch, promptTokenUpperWeights)
+		bytesTotal += b
+		milliTotal += m
+	}
+	if len(probe.firstChunk) > 0 {
+		b, m := routedTextMetricsWithWeights(probe.firstChunk, promptTokenUpperWeights)
+		bytesTotal += b
+		milliTotal += m
+	}
+	return routedEstimatedCompTokens(bytesTotal, milliTotal, maxOutput)
+}
+
 // routedPromptEstimateForClose returns a conservative token estimate for the
 // request body: max(ceil(accountingBytes/3), promptTokenClassEstimate(accounting))
 // using promptTokenUseBoundCloseWeights plus Vision media token allowances,
@@ -3491,11 +3529,15 @@ func routedUpstreamFaultOutcome(outcome string) string {
 // alphanumeric, digit, hex, JSON, and control-character payloads while avoiding
 // the 2-4x worst-case headroom of promptBound.
 func routedPromptEstimateForClose(upstreamBody []byte, promptBound int64, modelCfg config.RouterBackendModelConfig) int64 {
+	return routedPromptEstimateWithWeights(upstreamBody, promptBound, modelCfg, promptTokenUseBoundCloseWeights)
+}
+
+func routedPromptEstimateWithWeights(upstreamBody []byte, promptBound int64, modelCfg config.RouterBackendModelConfig, weights promptTokenClassWeights) int64 {
 	accounting, images := visionAccountingBody(upstreamBody)
 	var est int64
 	if len(upstreamBody) > 0 {
 		est = int64(math.Ceil(float64(len(accounting)) / 3.0))
-		if classEst, ok := promptTokenClassEstimate(accounting, promptTokenUseBoundCloseWeights); ok && classEst > est {
+		if classEst, ok := promptTokenClassEstimate(accounting, weights); ok && classEst > est {
 			est = classEst
 		}
 		est += int64(images * visionMediaTokenAllowance)
@@ -3631,10 +3673,11 @@ func routedPlainTextChunk(raw []byte) (plain int64, hasUsage, hasFinish bool) {
 // seller offer) so UseBound closes can report delivered output estimates.
 type routedTextCounter struct {
 	*wholesaleStreamWriter
-	bytes      *int64
-	tokenMilli *int64
-	sv         *sellerServed
-	delivered  *routedDeliveredText
+	bytes             *int64
+	tokenMilli        *int64
+	prepaidTokenMilli *int64
+	sv                *sellerServed
+	delivered         *routedDeliveredText
 }
 
 func (c routedTextCounter) Write(b []byte) (int, error) {
@@ -3646,6 +3689,10 @@ func (c routedTextCounter) Write(b []byte) (int, error) {
 	}
 	if c.tokenMilli != nil {
 		*c.tokenMilli += m
+	}
+	if c.prepaidTokenMilli != nil {
+		_, pm := routedTextMetricsWithWeights(b, promptTokenUpperWeights)
+		*c.prepaidTokenMilli += pm
 	}
 	if c.sv != nil {
 		c.sv.text += n
@@ -4400,6 +4447,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	allowLogprobs := modelCfg.EffectiveLogprobs() && routedPayloadRequestsLogprobs(upstreamBody)
 	promptBound := routedPromptBound(upstreamBody, modelCfg)
 	promptEst := routedPromptEstimateForClose(upstreamBody, promptBound, modelCfg)
+	prepaidPromptEst := routedPromptEstimateForPrepaidDisconnect(upstreamBody, promptBound, modelCfg)
 	if !spillover {
 		demand.setRequest(chat, "", "", effectiveMaxTokens)
 		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
@@ -4548,6 +4596,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		promptCacheWriteOff = true
 		upstreamBody = rebuilt
 		emulatedCustomTools = rebuiltCustomTools
+		promptEst = routedPromptEstimateForClose(upstreamBody, promptBound, modelCfg)
+		prepaidPromptEst = routedPromptEstimateForPrepaidDisconnect(upstreamBody, promptBound, modelCfg)
 		return true
 	}
 	if admitErr != nil && admitReq.CacheWrite && admitErr.RawStatus == http.StatusBadRequest && admitErr.RawCode == "invalid_request_body" {
@@ -4791,6 +4841,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	// observedCacheWriteTok is the served attempt's reported cache-write
 	// prompt tokens, set where its usage is read (non-streaming or SSE).
 	var observedCacheWriteTok int64
+	isObservedUseBound := func(reason string) bool {
+		return admitResp.UnlimitedApplied || (chat.Stream && admitResp.Funding == "prepaid" && !admitResp.FreeAccessApplied && isPrepaidObservedDisconnectReason(reason))
+	}
 	closeHoldWithVisualObserved := func(promptTok, cachedTok, compTok, visualTok int64, useBound, useBoundObserved bool, reason string) {
 		sellerAttributed := false
 		if servedSeller != nil {
@@ -4804,7 +4857,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				sellerOutcome = sellerOutcomeState{set: true, sticky: true, status: http.StatusBadGateway}
 			}
 		}
-		useBoundObserved = useBound && useBoundObserved && admitResp.UnlimitedApplied
+		useBoundObserved = useBound && useBoundObserved && isObservedUseBound(reason)
+		if useBoundObserved {
+			cachedTok = 0
+		}
 		// `models` fallback: only a confirmed close at zero tokens without
 		// use_bound leaves this attempt uncharged; anything else (a charge,
 		// a bound close, an unconfirmed or failed close) stops fallback.
@@ -4905,7 +4961,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			RoutedSellerEarnedCredits:       reqBody.SellerEarnedCredits,
 		}
 		if sellerAttributed && servedSeller.attributable {
-			s.recordSellerSpend(sellerRoute, servedSeller, estimateRoutedGrossCredits(admitResp, promptTok, cachedTok, compTok, useBound, promptBound, effectiveMaxTokens))
+			s.recordSellerSpend(sellerRoute, servedSeller, estimateRoutedGrossCredits(admitResp, promptTok, cachedTok, compTok, useBound, useBoundObserved, promptBound, effectiveMaxTokens))
 		}
 		if videoClose != nil {
 			closeRec.RoutedVideoDurationSeconds = videoClose.DurationSeconds
@@ -4937,8 +4993,13 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		closeHoldWithVisualObserved(promptTok, cachedTok, compTok, 0, useBound, false, reason)
 	}
 	closeHoldObservedWithVisual := func(promptTok, cachedTok, compTok, visualTok int64, reason string) {
-		observed := admitResp.UnlimitedApplied
-		if !observed {
+		observed := isObservedUseBound(reason)
+		if observed {
+			if !admitResp.UnlimitedApplied && prepaidPromptEst > promptTok {
+				promptTok = prepaidPromptEst
+			}
+			cachedTok = 0
+		} else {
 			if reason == "completed_without_usage" || reason == "stream_output_exceeded" {
 				promptTok, cachedTok, compTok = promptBound, 0, effectiveMaxTokens
 			} else {
@@ -4960,6 +5021,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		upstreamBody = rebuiltBody
 		emulatedCustomTools = rebuiltCustomTools
+		promptEst = routedPromptEstimateForClose(upstreamBody, promptBound, modelCfg)
+		prepaidPromptEst = routedPromptEstimateForPrepaidDisconnect(upstreamBody, promptBound, modelCfg)
 		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil {
 			adapter.setEffectiveMaxOutputTokens(effectiveMaxTokens)
 		}
@@ -5746,7 +5809,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			releaseLeg()
 			_ = attemptResp.Body.Close()
 			if r.Context().Err() != nil {
-				closeHoldObserved(promptEst, 0, 0, "client_disconnect_after_dispatch")
+				probeComp := int64(0)
+				if !admitResp.UnlimitedApplied {
+					probeComp = probeObservedCompTokens(probe, effectiveMaxTokens)
+				}
+				closeHoldObserved(promptEst, 0, probeComp, "client_disconnect_after_dispatch")
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
@@ -6101,14 +6168,23 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	keepalive := &wholesaleStreamWriter{w: w, flusher: flusher}
 	var deliveredOutputBytes int64
 	var deliveredTokenMilli int64
+	var deliveredPrepaidTokenMilli int64
 	deliveredText := &routedDeliveredText{}
 	streamWriter := http.ResponseWriter(routedTextCounter{
 		wholesaleStreamWriter: keepalive,
 		bytes:                 &deliveredOutputBytes,
 		tokenMilli:            &deliveredTokenMilli,
+		prepaidTokenMilli:     &deliveredPrepaidTokenMilli,
 		sv:                    servedSeller,
 		delivered:             deliveredText,
 	})
+	disconnectCompEst := func() int64 {
+		milli := deliveredTokenMilli
+		if !admitResp.UnlimitedApplied && deliveredPrepaidTokenMilli > milli {
+			milli = deliveredPrepaidTokenMilli
+		}
+		return routedEstimatedCompTokens(deliveredOutputBytes, milli, effectiveMaxTokens)
+	}
 	stopKeepalives := startWholesaleKeepalives(r.Context().Done(), keepalive, false)
 	defer stopKeepalives()
 
@@ -6243,7 +6319,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				closeHold(pTok, cachedTok, billedComp, false, "client_disconnect_with_usage")
 				demand.markTerminalOutcome(pTok, billedComp, "client_disconnect", true)
 			} else {
-				estComp := routedEstimatedCompTokens(deliveredOutputBytes, deliveredTokenMilli, effectiveMaxTokens)
+				estComp := disconnectCompEst()
 				closeHoldObserved(promptEst, 0, estComp, "client_disconnect_without_usage")
 				demand.markTerminalOutcome(promptEst, estComp, "client_disconnect", true)
 			}
@@ -6297,7 +6373,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				closeHold(pTok, cachedTok, billedComp, false, "client_disconnect_with_usage")
 				demand.markTerminalOutcome(pTok, billedComp, "client_disconnect", true)
 			} else {
-				estComp := routedEstimatedCompTokens(deliveredOutputBytes, deliveredTokenMilli, effectiveMaxTokens)
+				estComp := disconnectCompEst()
 				closeHoldObserved(promptEst, 0, estComp, "client_disconnect_without_usage")
 				demand.markTerminalOutcome(promptEst, estComp, "client_disconnect", true)
 			}
@@ -6385,7 +6461,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			closeHold(0, 0, 0, false, "client_disconnect_without_usage")
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 		} else {
-			estComp := routedEstimatedCompTokens(deliveredOutputBytes, deliveredTokenMilli, effectiveMaxTokens)
+			estComp := disconnectCompEst()
 			closeHoldObserved(promptEst, 0, estComp, "client_disconnect_without_usage")
 			demand.markTerminalOutcome(promptEst, estComp, "client_disconnect", true)
 		}
