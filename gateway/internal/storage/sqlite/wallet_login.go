@@ -304,20 +304,8 @@ func (s *Store) CompleteWalletAuthLogin(ctx context.Context, req storage.WalletA
 		return storage.WalletAuthLoginResult{}, err
 	}
 
-	res, err := tx.ExecContext(ctx, `
-		UPDATE wallet_auth_challenges
-		SET consumed_at = ?
-		WHERE nonce_hash = ? AND consumed_at = ''`,
-		encodeTime(nowUTC), req.NonceHash)
-	if err != nil {
+	if err := consumeWalletAuthChallenge(ctx, tx, req.NonceHash, nowUTC); err != nil {
 		return storage.WalletAuthLoginResult{}, err
-	}
-	rowsAffected, err := res.RowsAffected()
-	if err != nil {
-		return storage.WalletAuthLoginResult{}, err
-	}
-	if rowsAffected != 1 {
-		return storage.WalletAuthLoginResult{}, storage.ErrWalletChallengeConsumed
 	}
 
 	keyOut := storage.APIKey{
@@ -649,4 +637,30 @@ func (s *Store) DowngradeWalletDefaultToPrepaid(ctx context.Context, accountID s
 		return false, err
 	}
 	return recordAudit, nil
+}
+
+// ConsumeWalletAuthChallenge spends a wallet challenge exactly once, without
+// signing anyone in.
+func (s *Store) ConsumeWalletAuthChallenge(ctx context.Context, nonceHash []byte, now time.Time) error {
+	return consumeWalletAuthChallenge(ctx, s.db, nonceHash, now.UTC())
+}
+
+func consumeWalletAuthChallenge(ctx context.Context, db interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, nonceHash []byte, now time.Time) error {
+	res, err := db.ExecContext(ctx, `
+		UPDATE wallet_auth_challenges
+		SET consumed_at = ?
+		WHERE nonce_hash = ? AND consumed_at = ''`, encodeTime(now), nonceHash)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return storage.ErrWalletChallengeConsumed
+	}
+	return nil
 }

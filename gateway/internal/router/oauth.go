@@ -885,7 +885,7 @@ func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter
 
 // oauthReturnParams are the values only the callback may put on return_to;
 // a caller-supplied return_to never carries them through.
-var oauthReturnParams = []string{"handoff", "seller_bind", "seller_bind_error", "error"}
+var oauthReturnParams = []string{"handoff", "seller_bind", "seller_bind_error", "delete_ticket", "error"}
 
 // returnTarget parses an allowlisted return_to and drops any preset
 // oauthReturnParams from its query and fragment.

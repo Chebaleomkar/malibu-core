@@ -2,6 +2,8 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,8 +24,8 @@ import (
 
 // SPEC-006 §5.16 permanent account deletion. The owner deletes the account
 // (account_deletion_self.go), or asks by email and an operator, who has checked
-// that the account is theirs, deletes it here. The account is shut at once, the coordinator closes the
-// billing side (SPEC-005 §2.1i), then the personal data is erased. A
+// that the account is theirs, deletes it here. The account is shut at once, the
+// coordinator closes the billing side (SPEC-005 §2.1i), then the personal data is erased. A
 // background worker finishes whatever a failure, Stripe or an open card dispute
 // left over.
 
@@ -40,6 +42,10 @@ const (
 
 	deletionBlockerPartner   = "partner_account"
 	deletionBlockerReferrals = "affiliate_earnings_unpaid"
+
+	// deletionStepBillingBlocked: billing refused after the account was shut.
+	// It may never clear by itself.
+	deletionStepBillingBlocked = "billing_blocked"
 )
 
 var (
@@ -425,6 +431,36 @@ func (s *Server) finishAccountDeletion(ctx context.Context, store accountDeletio
 	if err := store.DeferAccountDeletion(dctx, accountID, step, s.now()); err != nil {
 		slog.Warn("account deletion retry not recorded", "account_id", accountID, "error", err)
 	}
+	if step == deletionStepBillingBlocked {
+		s.reportBlockedDeletion(dctx, accountID)
+	}
+}
+
+// reportBlockedDeletion opens one support ticket for a deletion that billing
+// refuses: the owner is locked out and a subscription may still run, so staff
+// have to settle it. The ticket goes with the account's data once the deletion
+// finishes.
+func (s *Server) reportBlockedDeletion(ctx context.Context, accountID string) {
+	sum := sha256.Sum256([]byte("deletion_blocked\x00" + accountID))
+	id := "tkt_del_" + hex.EncodeToString(sum[:12])
+	if _, _, err := s.store.AdminGetSupportTicket(ctx, id); err == nil {
+		return
+	}
+	now := s.now()
+	ticket := storage.SupportTicket{
+		TicketID: id, AccountID: accountID, Channel: "console_ticket", Category: "billing",
+		Subject: "Account deletion is stuck: billing refused it", Status: "open", Priority: "urgent", HandlerMode: "human_only",
+		LastUserActivity: now, CreatedAt: now, UpdatedAt: now,
+	}
+	msg := storage.SupportTicketMessage{
+		MessageID: mustID("tmsg"), TicketID: id, SenderRole: "user", SenderLabel: "Malibu system", CreatedAt: now,
+		Body: "The account is closed, but billing refused to close because something is unsettled, such as new earnings. A subscription may still renew. Settle it, then repeat the deletion in the staff tool.",
+	}
+	if err := s.store.CreateSupportTicket(ctx, ticket, msg, 0, storage.SupportVisitorLimits{}); err != nil {
+		slog.Error("blocked account deletion not reported to support", "account_id", accountID, "error", err)
+		return
+	}
+	s.supportWebhook().enqueue(supportEventFor("ticket.created", ticket, msg.MessageID, now))
 }
 
 // runAccountDeletionSteps returns the step that did not finish, or "".
@@ -434,7 +470,7 @@ func (s *Server) runAccountDeletionSteps(ctx context.Context, store accountDelet
 	closure, err := s.closeBilling(ctx, accountID, waivedAmount)
 	switch {
 	case errors.Is(err, errDeletionBlocked):
-		return "billing_blocked", err
+		return deletionStepBillingBlocked, err
 	case err != nil:
 		return "billing", err
 	}

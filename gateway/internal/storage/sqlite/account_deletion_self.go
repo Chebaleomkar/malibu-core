@@ -2,7 +2,6 @@ package sqlite
 
 import (
 	"context"
-	"crypto/hmac"
 	"database/sql"
 	"errors"
 	"time"
@@ -35,7 +34,14 @@ CREATE TABLE IF NOT EXISTS sign_in_hold_accounts (
 CREATE INDEX IF NOT EXISTS idx_sign_in_hold_accounts_expires ON sign_in_hold_accounts(expires_at);
 `
 
+const signInHoldMargin = time.Minute
+
 const deletionTicketLive = `ticket_hash = ? AND account_id = ? AND expires_at > ?`
+
+func (s *Store) ensureSelfDeletionTables(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, selfDeletionDDL)
+	return err
+}
 
 // StoreDeletionTicket records a fresh sign-in proof for the account. It
 // replaces the account's earlier tickets.
@@ -82,22 +88,6 @@ func spendDeletionTicketTx(ctx context.Context, tx *immediateTx, ticketHash, acc
 	return nil
 }
 
-// ConsumeWalletAuthChallenge spends a wallet challenge exactly once.
-func (s *Store) ConsumeWalletAuthChallenge(ctx context.Context, nonceHash []byte, now time.Time) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE wallet_auth_challenges SET consumed_at = ? WHERE nonce_hash = ? AND consumed_at = ''`, encodeTime(now.UTC()), nonceHash)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n != 1 {
-		return storage.ErrWalletChallengeConsumed
-	}
-	return nil
-}
-
 // ConsumeEmailCode checks a mailed code and spends it, without signing anyone
 // in. Wrong codes count toward the code's attempt limit.
 func (s *Store) ConsumeEmailCode(ctx context.Context, codeID, canonicalEmail string, codeHash []byte, now time.Time) error {
@@ -110,57 +100,6 @@ func (s *Store) ConsumeEmailCode(ctx context.Context, codeID, canonicalEmail str
 		return err
 	}
 	return tx.Commit()
-}
-
-// consumeEmailCodeTx spends a live code and returns the address it was sent
-// to. For a wrong code it commits the counted attempt, so the caller must stop
-// on any error.
-func consumeEmailCodeTx(ctx context.Context, tx *immediateTx, codeID, canonicalEmail string, codeHash []byte, now time.Time) (string, error) {
-	var storedEmail, storedCanonical, expiresAt, consumedAt string
-	var storedHash []byte
-	var attempts, maxAttempts int
-	err := tx.QueryRowContext(ctx, `
-		SELECT canonical_email, email, code_hash, attempts, max_attempts, expires_at, consumed_at
-		FROM email_auth_codes
-		WHERE code_id = ?`, codeID,
-	).Scan(&storedCanonical, &storedEmail, &storedHash, &attempts, &maxAttempts, &expiresAt, &consumedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", storage.ErrEmailCodeInvalid
-	}
-	if err != nil {
-		return "", err
-	}
-	if storedCanonical != canonicalEmail || consumedAt != "" {
-		return "", storage.ErrEmailCodeInvalid
-	}
-	exp := decodeTime(expiresAt)
-	if exp.IsZero() || !exp.After(now) {
-		return "", storage.ErrEmailCodeExpired
-	}
-	if attempts >= maxAttempts {
-		return "", storage.ErrEmailCodeLocked
-	}
-	if !hmac.Equal(storedHash, codeHash) {
-		nextAttempts := attempts + 1
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE email_auth_codes SET attempts = ? WHERE code_id = ?`, nextAttempts, codeID); err != nil {
-			return "", err
-		}
-		if err := tx.Commit(); err != nil {
-			return "", err
-		}
-		if nextAttempts >= maxAttempts {
-			return "", storage.ErrEmailCodeLocked
-		}
-		return "", storage.ErrEmailCodeInvalid
-	}
-	// Mark consumed before anything else so the code is strictly single-use.
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE email_auth_codes SET consumed_at = ? WHERE code_id = ? AND consumed_at = ''`,
-		encodeTime(now), codeID); err != nil {
-		return "", err
-	}
-	return storedEmail, nil
 }
 
 // ApplySignInHold takes the free daily quota from an account that was opened
@@ -195,7 +134,9 @@ func (s *Store) ApplySignInHold(ctx context.Context, signInHashes []string, acco
 	if err := tx.QueryRowContext(ctx, `SELECT created_at FROM accounts WHERE account_id = ?`, accountID).Scan(&created); err != nil {
 		return false, err
 	}
-	if decodeTime(created).Unix() < heldAt {
+	// created_at is read before a sign-in waits for the write lock, so an
+	// account opened during the deletion can look slightly older than it.
+	if decodeTime(created).Unix() < heldAt-int64(signInHoldMargin/time.Second) {
 		return false, nil
 	}
 	if err := execAll(ctx, tx, []accountStatement{

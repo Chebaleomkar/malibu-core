@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"crypto/hmac"
 	"database/sql"
 	"errors"
 	"strings"
@@ -509,4 +510,55 @@ func (s *Store) ConsumeAppleTokenHash(ctx context.Context, tokenHash []byte, exp
 		return err
 	}
 	return tx.Commit()
+}
+
+// consumeEmailCodeTx spends a live code and returns the address it was sent
+// to. For a wrong code it commits the counted attempt, so the caller must stop
+// on any error.
+func consumeEmailCodeTx(ctx context.Context, tx *immediateTx, codeID, canonicalEmail string, codeHash []byte, now time.Time) (string, error) {
+	var storedEmail, storedCanonical, expiresAt, consumedAt string
+	var storedHash []byte
+	var attempts, maxAttempts int
+	err := tx.QueryRowContext(ctx, `
+		SELECT canonical_email, email, code_hash, attempts, max_attempts, expires_at, consumed_at
+		FROM email_auth_codes
+		WHERE code_id = ?`, codeID,
+	).Scan(&storedCanonical, &storedEmail, &storedHash, &attempts, &maxAttempts, &expiresAt, &consumedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", storage.ErrEmailCodeInvalid
+	}
+	if err != nil {
+		return "", err
+	}
+	if storedCanonical != canonicalEmail || consumedAt != "" {
+		return "", storage.ErrEmailCodeInvalid
+	}
+	exp := decodeTime(expiresAt)
+	if exp.IsZero() || !exp.After(now) {
+		return "", storage.ErrEmailCodeExpired
+	}
+	if attempts >= maxAttempts {
+		return "", storage.ErrEmailCodeLocked
+	}
+	if !hmac.Equal(storedHash, codeHash) {
+		nextAttempts := attempts + 1
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE email_auth_codes SET attempts = ? WHERE code_id = ?`, nextAttempts, codeID); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", err
+		}
+		if nextAttempts >= maxAttempts {
+			return "", storage.ErrEmailCodeLocked
+		}
+		return "", storage.ErrEmailCodeInvalid
+	}
+	// Mark consumed before anything else so the code is strictly single-use.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE email_auth_codes SET consumed_at = ? WHERE code_id = ? AND consumed_at = ''`,
+		encodeTime(now), codeID); err != nil {
+		return "", err
+	}
+	return storedEmail, nil
 }

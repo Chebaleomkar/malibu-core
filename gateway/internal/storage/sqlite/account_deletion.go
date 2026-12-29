@@ -72,9 +72,6 @@ func (s *Store) ensureAccountDeletionTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, accountDeletionDDL); err != nil {
 		return err
 	}
-	if _, err := s.db.ExecContext(ctx, selfDeletionDDL); err != nil {
-		return err
-	}
 	if _, err := s.db.ExecContext(ctx, `
 		CREATE INDEX IF NOT EXISTS idx_audit_events_account ON audit_events(account_id);
 		CREATE INDEX IF NOT EXISTS idx_audit_events_seller_wallet_bound ON audit_events(event_id) WHERE event_type = 'seller_payout_wallet_bound';

@@ -35,7 +35,7 @@ func (e *deletionEnv) ticket(t *testing.T) string {
 
 func (e *deletionEnv) deleteSelf(t *testing.T, ticket string) (int, map[string]any) {
 	t.Helper()
-	return e.post(t, accountDeletionPath, fmt.Sprintf(`{"confirm":"DELETE","ticket":%q}`, ticket))
+	return e.post(t, accountDeletionPath, fmt.Sprintf(`{"confirm":"DELETE","ticket":%q,"shown":{"unspent_balance":"4.50"}}`, ticket))
 }
 
 func (e *deletionEnv) alive(t *testing.T, why string) {
@@ -74,8 +74,8 @@ func TestSelfDeletionHoldsFreeOffers(t *testing.T) {
 	if code, out := e.deleteSelf(t, ticket); code != http.StatusOK || out["status"] != "deleted" {
 		t.Fatalf("delete: %d %v", code, out)
 	}
-	if code, _ := e.deleteSelf(t, ticket); code != http.StatusForbidden {
-		t.Fatalf("the key must stop working: %d", code)
+	if code, out := e.deleteSelf(t, ticket); code != http.StatusForbidden || errCode(out) != "account_deleted" {
+		t.Fatalf("the key must stop working and say why: %d %v", code, out)
 	}
 	if n := e.count(t, `SELECT COUNT(*) FROM audit_events WHERE event_type = 'account_deletion_requested' AND actor = account_id AND account_id = ?`, deletionTestAccount); n != 1 {
 		t.Fatal("the audit event must name the owner as the actor")
@@ -296,6 +296,19 @@ func TestSelfDeletionEmailProof(t *testing.T) {
 	if code, out := e.post(t, "/v1/auth/email/verify", fmt.Sprintf(`{"challenge_id":%q,"email":"person@gmail.com","code":%q}`, id, mailed)); code != http.StatusUnauthorized {
 		t.Fatalf("deletion code used to sign in: %d %v", code, out)
 	}
+	oldID, oldCode := id, mailed
+	id, mailed = start(accountDeletionEmailStartPath, `{}`)
+	if code, _ := e.post(t, accountDeletionEmailVerifyPath, fmt.Sprintf(`{"challenge_id":%q,"code":%q}`, oldID, oldCode)); code != http.StatusUnauthorized {
+		t.Fatalf("a new code must cancel the earlier one: %d", code)
+	}
+	id, mailed = start(accountDeletionEmailStartPath, `{}`)
+	if code, out := e.post(t, accountDeletionEmailStartPath, `{}`); code != http.StatusTooManyRequests || errCode(out) != "email_auth_rate_limited" {
+		t.Fatalf("a fourth code within the hour: %d %v", code, out)
+	}
+	if code, out := e.post(t, "/v1/auth/email/start", `{"email":"person@gmail.com"}`); code != http.StatusOK {
+		t.Fatalf("deletion codes must leave a sign-in code: %d %v", code, out)
+	}
+	e.key, _ = issueKey(t, e.store, e.cfg, "acct_mail") // the request limit is per key
 	body := fmt.Sprintf(`{"challenge_id":%q,"code":%q}`, id, mailed)
 	wrong := "000000"
 	if mailed == wrong {
@@ -313,6 +326,87 @@ func TestSelfDeletionEmailProof(t *testing.T) {
 	}
 	if code, out := e.deleteSelf(t, out["ticket"].(string)); code != http.StatusOK || out["status"] != "deleted" {
 		t.Fatalf("delete: %d %v", code, out)
+	}
+}
+
+// A revoked key must not look like a deleted account.
+func TestSelfDeletionWithRevokedKey(t *testing.T) {
+	e := newDeletionEnv(t)
+	ticket := e.ticket(t)
+	if _, err := e.db.Exec(`UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE account_id = ?`, fixedNow().Format(time.RFC3339), deletionTestAccount); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := e.deleteSelf(t, ticket); code != http.StatusForbidden || errCode(out) != "api_key_revoked" {
+		t.Fatalf("revoked key: %d %v", code, out)
+	}
+	e.alive(t, "a revoked key")
+}
+
+func TestSelfDeletionRefusesMoreThanShown(t *testing.T) {
+	e := newDeletionEnv(t)
+	ticket := e.ticket(t)
+	for _, preview := range []string{
+		`{"unspent_balance":"504.50","blockers":[]}`,
+		`{"unspent_balance":"4.50","promo_credit":"1.00","blockers":[]}`,
+		`{"unspent_balance":"4.50","subscription_active":true,"blockers":[]}`,
+	} {
+		e.preview = preview
+		if code, out := e.deleteSelf(t, ticket); code != http.StatusConflict || errCode(out) != "account_deletion_changed" {
+			t.Fatalf("%s: %d %v", preview, code, out)
+		}
+		e.alive(t, preview)
+	}
+	// Spending some of it meanwhile is fine, and the ticket is still good.
+	e.preview = `{"unspent_balance":"4.10","blockers":[]}`
+	if code, out := e.deleteSelf(t, ticket); code != http.StatusOK || out["status"] != "deleted" {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+}
+
+// Billing may refuse after the account is shut. Staff must hear of it once,
+// and the owner must not be told that all is well.
+func TestSelfDeletionBlockedByBillingReachesSupport(t *testing.T) {
+	e := newDeletionEnv(t)
+	e.closeStatus = http.StatusConflict
+	ticket := e.ticket(t)
+	if code, out := e.deleteSelf(t, ticket); code != http.StatusOK || out["status"] != "needs_support" {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+	if code, out := e.deleteSelf(t, ticket); code != http.StatusForbidden || errCode(out) != "account_deletion_needs_support" {
+		t.Fatalf("repeat: %d %v", code, out)
+	}
+	e.work(t, fixedNow().Add(24*time.Hour))
+	tickets := `SELECT COUNT(*) FROM support_tickets WHERE account_id = ? AND priority = 'urgent' AND handler_mode = 'human_only'`
+	if n := e.count(t, tickets, deletionTestAccount); n != 1 {
+		t.Fatalf("support tickets: %d, want 1", n)
+	}
+	e.closeStatus = http.StatusOK
+	e.work(t, fixedNow().Add(72*time.Hour))
+	if n := e.count(t, tickets, deletionTestAccount); n != 0 {
+		t.Fatal("the ticket must go once the deletion finishes")
+	}
+}
+
+// Staff deletions hold the sign-ins too, and every sign-in that can come back
+// is held.
+func TestDeletionHoldsEverySignIn(t *testing.T) {
+	e := newDeletionEnv(t)
+	srv := New(e.cfg, e.store, nil, WithNow(fixedNow), WithHTTPClient(e.client))
+	defer srv.StopBackgroundLoops()
+	for _, provider := range recoverableLoginProviders {
+		old, fresh, user := "acct_old_"+provider, "acct_new_"+provider, "user-"+provider
+		e.addAccount(t, old, provider, user, "")
+		if code, out := e.delete(t, old); code != http.StatusOK || out["status"] != "deleted" {
+			t.Fatalf("%s: %d %v", provider, code, out)
+		}
+		e.addAccount(t, fresh, provider, user, "")
+		// A sign-in that waited for the deletion looks a moment older.
+		if _, err := e.db.Exec(`UPDATE accounts SET created_at = ? WHERE account_id = ?`, fixedNow().Add(-2*time.Second).UTC().Format(time.RFC3339), fresh); err != nil {
+			t.Fatal(err)
+		}
+		if held, err := srv.applySignInHold(context.Background(), fresh, provider, user, ""); err != nil || !held {
+			t.Fatalf("%s: held=%v err=%v", provider, held, err)
+		}
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/notifications"
+	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
@@ -42,6 +43,9 @@ const (
 	deletionConfirmation     = "DELETE"
 	deletionAccountRPM       = 10
 	deletionSelfNote         = "self-serve"
+	// deletionCodesPerHour is below the sign-in limit of an address, so that a
+	// stolen key cannot use up the owner's sign-in codes.
+	deletionCodesPerHour = 3
 
 	// deletionBlockerNoSignIn: nothing but an API key ties the owner to the
 	// account, so support has to check the request.
@@ -61,13 +65,17 @@ type selfDeletionStore interface {
 // selfDeletionPreview is what the owner sees before deleting.
 type selfDeletionPreview struct {
 	accountDeletionPreview
-	SignInMethods []string `json:"sign_in_methods"`
+	AccountID string `json:"account_id"`
+	// SeparateSellerAccount: the owner's wallet also has a wallet-only seller
+	// account (SPEC-056), which this deletion leaves open.
+	SeparateSellerAccount bool     `json:"separate_seller_account"`
+	SignInMethods         []string `json:"sign_in_methods"`
 	// EmailHint is the masked address a code would go to.
 	EmailHint string `json:"email_hint,omitempty"`
 }
 
 func (s *Server) selfDeletionPreview(ctx context.Context, accountID, reqID string, identities []storage.AccountIdentity) (selfDeletionPreview, error) {
-	p := selfDeletionPreview{SignInMethods: []string{}}
+	p := selfDeletionPreview{AccountID: accountID, SignInMethods: []string{}}
 	var err error
 	if p.accountDeletionPreview, err = s.accountDeletionPreview(ctx, accountID, reqID); err != nil {
 		return p, err
@@ -84,6 +92,13 @@ func (s *Server) selfDeletionPreview(ctx context.Context, accountID, reqID strin
 		}
 		if offered && !slices.Contains(p.SignInMethods, i.Provider) {
 			p.SignInMethods = append(p.SignInMethods, i.Provider)
+		}
+		if i.Provider == auth.WalletAuthChainEVM {
+			known, err := s.walletSellerKnown(ctx, sellermarket.SellerAccountIDForWallet(i.ProviderUserID))
+			if err != nil {
+				return p, err
+			}
+			p.SeparateSellerAccount = p.SeparateSellerAccount || known
 		}
 	}
 	if email := s.deletionEmail(identities); email != "" {
@@ -136,11 +151,16 @@ func (s *Server) admitSelfDeletion(w http.ResponseWriter, r *http.Request, body 
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return "", nil, false
 	}
+	if state := s.deletionOfKeyAccount(r); state != nil {
+		writeAccountDeleted(w, state)
+		return "", nil, false
+	}
 	validation, ok := s.rejectEphemeralTokensForBilling(w, r)
 	if !ok {
 		return "", nil, false
 	}
-	if d := s.programRateLimiter().allowPerMinute("acct|"+validation.AccountID+"|account_deletion", deletionAccountRPM, s.now()); !d.Admitted {
+	// Per key, so that a stolen one cannot keep the owner from deleting.
+	if d := s.programRateLimiter().allowPerMinute("acct|"+validation.AccountID+"|"+validation.KeyID+"|account_deletion", deletionAccountRPM, s.now()); !d.Admitted {
 		w.Header().Set("Retry-After", strconv.Itoa(max(d.RetryAfterSeconds, 1)))
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many account deletion requests")
 		return "", nil, false
@@ -154,6 +174,50 @@ func (s *Server) admitSelfDeletion(w http.ResponseWriter, r *http.Request, body 
 		return "", nil, false
 	}
 	return validation.AccountID, store, true
+}
+
+// deletionOfKeyAccount returns the started deletion of the account whose key
+// the request carries. A deletion revokes the keys, so without this a repeated
+// request could not tell a deleted account from a merely revoked key.
+func (s *Server) deletionOfKeyAccount(r *http.Request) *storage.AccountDeletionState {
+	token, ok := extractBearerToken(r.Header.Get("Authorization"))
+	store, storeOK := s.store.(accountDeletionStore)
+	if !ok || token == "" || !storeOK || sellermarket.IsSellerAPIKey(token) || strings.HasPrefix(token, walletSessionBearerPrefix) {
+		return nil
+	}
+	v, err := s.keyMgr.Validate(r.Context(), s.readStore(), token)
+	if err != nil || v.Active || v.AccountID == "" {
+		return nil
+	}
+	state, err := store.LookupAccountDeletion(r.Context(), v.AccountID)
+	if err != nil {
+		slog.Warn("account deletion state read failed", "request_id", requestID(r), "error", err)
+		return nil
+	}
+	return state
+}
+
+func writeAccountDeleted(w http.ResponseWriter, state *storage.AccountDeletionState) {
+	if deletionStatus(state) == deletionStatusNeedsSupport {
+		writeError(w, http.StatusForbidden, "permission_error", "account_deletion_needs_support", "This account is closed, but support has to finish its deletion")
+		return
+	}
+	writeError(w, http.StatusForbidden, "permission_error", "account_deleted", "This account was deleted")
+}
+
+const deletionStatusNeedsSupport = "needs_support"
+
+// deletionStatus is what the owner is told about a started deletion.
+func deletionStatus(state *storage.AccountDeletionState) string {
+	switch {
+	case state == nil:
+		return "in_progress"
+	case !state.DoneAt.IsZero():
+		return "deleted"
+	case state.LastStep == deletionStepBillingBlocked:
+		return deletionStatusNeedsSupport
+	}
+	return "in_progress"
 }
 
 // handleAccountDeletion serves GET /v1/account/deletion, what the owner loses
@@ -191,13 +255,15 @@ func (s *Server) handleSelfDeletionPreview(w http.ResponseWriter, r *http.Reques
 }
 
 // handleSelfDeletion serves POST /v1/account/deletion
-// {"confirm":"DELETE","ticket","waive_referral_earnings"}. The last field is
-// the unpaid referral amount the owner was shown and gives up.
+// {"confirm":"DELETE","ticket","shown","waive_referral_earnings"}. shown is
+// what the owner saw they would lose; more than that is not deleted. The last
+// field is the unpaid referral amount the owner was shown and gives up.
 func (s *Server) handleSelfDeletion(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Confirm               string `json:"confirm"`
-		Ticket                string `json:"ticket"`
-		WaiveReferralEarnings string `json:"waive_referral_earnings"`
+		Confirm               string      `json:"confirm"`
+		Ticket                string      `json:"ticket"`
+		WaiveReferralEarnings string      `json:"waive_referral_earnings"`
+		Shown                 shownLosses `json:"shown"`
 	}
 	accountID, store, ok := s.admitSelfDeletion(w, r, &req)
 	if !ok {
@@ -221,7 +287,18 @@ func (s *Server) handleSelfDeletion(w http.ResponseWriter, r *http.Request) {
 		writeDeletionUnavailable(w)
 		return
 	}
-	waived, ok := s.beginSelfDeletion(w, r, store, accountID, ticketHash, req.WaiveReferralEarnings)
+	// A second click or tab may have started the deletion meanwhile.
+	started, err := store.LookupAccountDeletion(r.Context(), accountID)
+	if err != nil || started != nil {
+		unlock()
+		if err != nil {
+			writeDeletionUnavailable(w)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": deletionStatus(started)})
+		return
+	}
+	waived, ok := s.beginSelfDeletion(w, r, store, accountID, ticketHash, req.WaiveReferralEarnings, req.Shown)
 	// Release the striped key-management lock before calling coordinator/Stripe.
 	unlock()
 	if !ok {
@@ -230,17 +307,33 @@ func (s *Server) handleSelfDeletion(w http.ResponseWriter, r *http.Request) {
 	// The account is shut. What follows must not stop if the browser leaves.
 	ctx := context.WithoutCancel(r.Context())
 	s.finishAccountDeletion(ctx, store, accountID, waived, 0)
-	status := "in_progress"
-	if state, err := store.LookupAccountDeletion(ctx, accountID); err == nil && state != nil && !state.DoneAt.IsZero() {
-		status = "deleted"
+	// An unreadable state counts as in progress; the worker goes on.
+	state, _ := store.LookupAccountDeletion(ctx, accountID)
+	writeJSON(w, http.StatusOK, map[string]any{"status": deletionStatus(state)})
+}
+
+// shownLosses is what the preview told the owner. A missing field counts as
+// nothing shown.
+type shownLosses struct {
+	UnspentBalance     string `json:"unspent_balance"`
+	PromoCredit        string `json:"promo_credit"`
+	SubscriptionActive bool   `json:"subscription_active"`
+}
+
+// cover reports whether the owner loses no more than they were shown.
+func (l shownLosses) cover(p accountDeletionPreview) bool {
+	covered := func(now, shown string) bool {
+		n, _ := parseUSDCToCredits(now)
+		seen, _ := parseUSDCToCredits(shown)
+		return n <= seen
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": status})
+	return covered(p.UnspentBalance, l.UnspentBalance) && covered(p.PromoCredit, l.PromoCredit) && (l.SubscriptionActive || !p.SubscriptionActive)
 }
 
 // beginSelfDeletion refuses a blocked account and shuts any other. It has
 // answered the request when it returns false. The first return value is the
 // unpaid referral amount given up, or "".
-func (s *Server) beginSelfDeletion(w http.ResponseWriter, r *http.Request, store selfDeletionStore, accountID, ticketHash, waive string) (string, bool) {
+func (s *Server) beginSelfDeletion(w http.ResponseWriter, r *http.Request, store selfDeletionStore, accountID, ticketHash, waive string, shown shownLosses) (string, bool) {
 	identities, err := store.ListAccountIdentities(r.Context(), accountID)
 	if err != nil {
 		writeDeletionUnavailable(w)
@@ -255,15 +348,19 @@ func (s *Server) beginSelfDeletion(w http.ResponseWriter, r *http.Request, store
 	waived := ""
 	if slices.Contains(preview.Blockers, deletionBlockerReferrals) {
 		// Earnings that grew since the owner looked are not given up.
-		shown, shownOK := parseUSDCToCredits(waive)
+		agreed, agreedOK := parseUSDCToCredits(waive)
 		unpaid, unpaidOK := parseUSDCToCredits(preview.AffiliateUnpaid)
-		if shownOK && unpaidOK && unpaid <= shown {
+		if agreedOK && unpaidOK && unpaid <= agreed {
 			waived = preview.AffiliateUnpaid
 			preview.Blockers = slices.DeleteFunc(preview.Blockers, func(b string) bool { return b == deletionBlockerReferrals })
 		}
 	}
 	if len(preview.Blockers) > 0 {
 		writeError(w, http.StatusConflict, "invalid_request_error", "account_deletion_blocked", "This account cannot be deleted yet: "+strings.Join(preview.Blockers, ", "))
+		return "", false
+	}
+	if !shown.cover(preview.accountDeletionPreview) {
+		writeError(w, http.StatusConflict, "invalid_request_error", "account_deletion_changed", "The account has more to lose than you were shown; check it again before you delete it")
 		return "", false
 	}
 	err = store.BeginAccountDeletion(r.Context(), storage.AccountDeletionRequest{
@@ -521,7 +618,8 @@ func (s *Server) handleDeletionEmailStart(w http.ResponseWriter, r *http.Request
 	err = codes.StoreEmailAuthCode(ctx, storage.EmailAuthCode{
 		CodeID: codeID, CanonicalEmail: address, Email: email, CodeHash: s.emailOTPCodeHash(codeID, address, code),
 		ClientIP: signupIPKey(s.clientIP(r)), MaxAttempts: emailAuthMaxAttempts, CreatedAt: now, ExpiresAt: now.Add(emailAuthCodeTTL),
-	}, now.Add(-time.Hour), s.emailCodeStartCaps(s.clientIP(r), storage.CanonicalEmail(email)))
+	}, now.Add(-time.Hour), append(s.emailCodeStartCaps(s.clientIP(r), storage.CanonicalEmail(email)),
+		storage.IssuanceCap{Surface: storage.SignupSurfaceDeletionCodeAccount, Key: accountID, Limit: deletionCodesPerHour}))
 	if errors.Is(err, storage.ErrRateLimit) {
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "email_auth_rate_limited", "Too many codes requested. Try again later.")
 		return
@@ -541,6 +639,10 @@ func (s *Server) handleDeletionEmailStart(w http.ResponseWriter, r *http.Request
 		}
 		writeError(w, http.StatusBadGateway, "server_error", "email_send_failed", "Could not send the code")
 		return
+	}
+	// Only the newest code stays valid, as with sign-in codes.
+	if err := codes.ConsumePriorEmailAuthCodes(context.WithoutCancel(ctx), address, codeID, now); err != nil {
+		slog.Warn("earlier account deletion codes not cancelled", "request_id", requestID(r), "error", err)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"challenge_id": codeID, "expires_in": int(emailAuthCodeTTL.Seconds()), "email_hint": maskEmail(email)})
 }
@@ -586,6 +688,9 @@ func (s *Server) handleDeletionEmailVerify(w http.ResponseWriter, r *http.Reques
 // back through another provider. An address that was only typed in proves
 // nothing and is left out.
 func (s *Server) signInHashes(identities []storage.AccountIdentity) []string {
+	if s.cfg.Auth.KeyHashSecret == "" {
+		return nil // an unkeyed hash of an address could be guessed
+	}
 	var out []string
 	add := func(provider, id string) {
 		mac := hmac.New(sha256.New, []byte(s.cfg.Auth.KeyHashSecret))
@@ -631,18 +736,22 @@ func (s *Server) applySignInHold(ctx context.Context, accountID, provider, provi
 }
 
 // signInHeld reports whether promos and referral credit are paused for the
-// account. A read failure counts as held.
-func (s *Server) signInHeld(ctx context.Context, accountID string) bool {
+// account.
+func (s *Server) signInHeld(ctx context.Context, accountID string) (bool, error) {
 	store, ok := s.store.(signInHoldStore)
 	if !ok {
-		return false
+		return false, nil
 	}
 	held, err := store.SignInHoldActive(ctx, accountID, s.now())
 	if err != nil {
 		slog.Warn("sign-in hold lookup failed", "error", err)
-		return true
 	}
-	return held
+	return held, err
+}
+
+func writeSignInHoldUnavailable(w http.ResponseWriter) {
+	setNoStoreHeaders(w.Header())
+	writeError(w, http.StatusServiceUnavailable, "service_unavailable", "service_unavailable", "Could not check this account. Retry shortly")
 }
 
 // promoGate refuses promo codes to accounts without a recoverable sign-in and
@@ -651,7 +760,12 @@ func (s *Server) promoGate(ctx context.Context, w http.ResponseWriter, accountID
 	if !s.verifiedSignInGate(ctx, w, accountID, writePromoSignInRequired) {
 		return false
 	}
-	if s.signInHeld(ctx, accountID) {
+	held, err := s.signInHeld(ctx, accountID)
+	if err != nil {
+		writeSignInHoldUnavailable(w)
+		return false
+	}
+	if held {
 		setNoStoreHeaders(w.Header())
 		writeError(w, http.StatusForbidden, "permission_error", "promo_sign_in_held", "Promo codes are not available for 30 days after an account with this sign-in was deleted")
 		return false
