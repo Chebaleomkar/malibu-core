@@ -148,9 +148,9 @@ const (
 	// unlimitedRenewalReminderMinutes before the end the reminder goes out.
 	unlimitedRenewalReminderMinutes = 3 * 24 * 60
 
-	// unlimitedLongWaitMinutes is how far back the long-wait tip looks. It
-	// spans several polls, so a short outage loses no email.
-	unlimitedLongWaitMinutes = 2 * 60
+	// unlimitedLongWaitMinutes is how far back the long-wait tip looks. A day
+	// covers a pause until the next UTC day after a provider stop.
+	unlimitedLongWaitMinutes = 24 * 60
 )
 
 // notificationPrefsReader is the read-only preference interface safe for
@@ -570,7 +570,7 @@ func (s *Server) writeUnsubscribeResult(w http.ResponseWriter, r *http.Request, 
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	w.WriteHeader(status)
-	title, body, form := "You're unsubscribed", "You will no longer get reminder or daily free-quota emails from Malibu. Your account and API keys are unchanged.", ""
+	title, body, form := "You're unsubscribed", "You will no longer get reminder, tip or daily free-quota emails from Malibu. Your account and API keys are unchanged.", ""
 	switch {
 	case status == http.StatusOK && confirmToken != "":
 		title, body = "Stop Malibu email reminders?", "You will no longer get setup reminders or daily free-quota emails from Malibu. Your account and API keys are unchanged."

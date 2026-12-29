@@ -15,7 +15,7 @@ func TestRenderUnlimitedLongWaitTip(t *testing.T) {
 		t.Fatalf("subject %q", subject)
 	}
 	for _, body := range []string{htmlBody, text} {
-		for _, want := range []string{UnlimitedOverflowSettingURL, "Overflow to PAYG credits", "Also overflow when slow-lane paced", "standard pay-as-you-go rates", "If your credits run out, those requests fail"} {
+		for _, want := range []string{UnlimitedOverflowSettingURL, "Overflow to PAYG credits", "X-Wait-For-Slot", "Also overflow when slow-lane paced", "standard pay-as-you-go rates", "If your credits run out, those requests fail"} {
 			if !strings.Contains(body, want) {
 				t.Errorf("missing %q", want)
 			}
@@ -23,6 +23,9 @@ func TestRenderUnlimitedLongWaitTip(t *testing.T) {
 		if strings.Contains(body, "{{") || strings.Contains(body, "$") {
 			t.Error("unfilled placeholder or a price")
 		}
+	}
+	if !strings.Contains(htmlBody, "Pricing &amp; Billing") || !strings.Contains(text, "Pricing & Billing") {
+		t.Error("Console page name")
 	}
 	if !strings.Contains(htmlBody, "token=a&amp;b") || !strings.Contains(text, "token=a&b") {
 		t.Error("unsubscribe link escaping")
@@ -76,7 +79,7 @@ func TestUnlimitedLongWaitTipSendsOnceIn30Days(t *testing.T) {
 	if res := pass(1); res.Sent != 1 {
 		t.Fatalf("day 31 %+v", res)
 	}
-	if len(sender.sent) != 2 || sender.sent[0].IdempotencyKey != "unlimited-long-wait-tip:acct_1:wait-2026-12-29" {
+	if len(sender.sent) != 2 || sender.sent[0].IdempotencyKey != "unlimited-long-wait-tip:acct_1:period-7" {
 		t.Fatalf("sent %+v", sender.sent)
 	}
 	if !strings.Contains(store.results[0], "|"+storage.EmailTemplateUnlimitedLongWait+"|2026-12-29|sent|") {

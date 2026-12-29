@@ -350,7 +350,7 @@ func TestFetchUnlimitedLongWaits(t *testing.T) {
 	if err != nil || len(waits) != 1 || waits[0].ID != 42 || waits[0].AccountID != "acct_1" || waits[0].LastWaitUTC != "2026-12-29T03:33:10Z" {
 		t.Fatalf("waits=%+v err=%v", waits, err)
 	}
-	if gotPath != "/internal/plans/unlimited/long-waits" || gotQuery != "after_id=10&limit=100&within_minutes=120" || gotAuth != "Bearer "+cfg.Coordinator.UpstreamCoordinatorBearer() {
+	if gotPath != "/internal/plans/unlimited/long-waits" || gotQuery != "after_id=10&limit=100&within_minutes=1440" || gotAuth != "Bearer "+cfg.Coordinator.UpstreamCoordinatorBearer() {
 		t.Fatalf("request path=%q query=%q", gotPath, gotQuery)
 	}
 }

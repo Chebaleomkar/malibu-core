@@ -16,7 +16,8 @@ const (
 )
 
 // UnlimitedLongWait is a paid subscriber whose slow-lane request was recently
-// told to wait at least UnlimitedLongWaitMin.
+// told to wait at least UnlimitedLongWaitMin. LastWaitUTC is the last paced
+// request, of any length, in an hour with such a wait.
 type UnlimitedLongWait struct {
 	ID          int64  `json:"id"` // the current plan_fee_charges period
 	AccountID   string `json:"account_id"`
@@ -34,7 +35,7 @@ func (s *Store) ListUnlimitedLongWaits(ctx context.Context, within time.Duration
 	rows, err := s.reader().QueryContext(ctx, `
 WITH waits AS (
     SELECT account_id, MAX(last_paced_at_ms) AS last_ms
-      FROM unlimited_paced_hourly
+      FROM unlimited_paced_hourly INDEXED BY idx_unlimited_paced_hourly_bucket
      WHERE hour_bucket_ms >= ?1 AND max_retry_after_ms >= ?2
      GROUP BY account_id)
 SELECT MAX(plan_fee_charges.id) AS period_id, waits.account_id, waits.last_ms

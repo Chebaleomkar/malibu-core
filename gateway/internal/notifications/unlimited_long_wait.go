@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"html"
+	"strconv"
 	"strings"
 	"time"
 
@@ -57,7 +58,8 @@ func NewUnlimitedLongWaitTipRunner(
 				out[i] = unlimitedMailTarget{ID: w.ID, AccountID: w.AccountID, render: RenderUnlimitedLongWaitTip}
 				if at, pErr := time.Parse(time.RFC3339, w.LastWaitUTC); pErr == nil {
 					out[i].DayUTC = at.UTC().Format("2006-01-02")
-					out[i].Ref = "wait-" + out[i].DayUTC
+					// The day can move between a failed send and its retry; the period does not.
+					out[i].Ref = "period-" + strconv.FormatInt(w.ID, 10)
 				}
 			}
 			return out, err
@@ -86,11 +88,11 @@ const unlimitedLongWaitTipHTML = `<!doctype html>
               <h1 style="margin:0 0 10px 0;font-size:26px;line-height:1.25;font-weight:700;color:#FAFBFF;">Skip the slow-lane waits with credits.</h1>
               <p style="margin:0 0 16px 0;font-size:15px;line-height:1.55;color:#B8D0D8;">Some of your Unlimited requests had a long wait after very heavy use. Your plan still works and never charges extra by itself. If you want to skip the waits, you can pay for those requests with pay-as-you-go credits:</p>
               <ol style="margin:0 0 16px 0;padding-left:22px;font-size:15px;line-height:1.55;color:#B8D0D8;">
-                <li style="margin:0 0 6px 0;">Add credits in Console, under Plans &amp; Billing.</li>
+                <li style="margin:0 0 6px 0;">Add credits in Console, under Pricing &amp; Billing.</li>
                 <li style="margin:0 0 6px 0;">Under &ldquo;When all slots are busy&rdquo;, choose &ldquo;Overflow to PAYG credits&rdquo;.</li>
                 <li style="margin:0 0 6px 0;">Tick &ldquo;Also overflow when slow-lane paced&rdquo; and save.</li>
               </ol>
-              <p style="margin:0 0 24px 0;font-size:15px;line-height:1.55;color:#B8D0D8;">Every request the slow lane would delay, even briefly, then runs right away and is billed to your credits at standard pay-as-you-go rates. Requests are also billed when all your slots are busy. If your credits run out, those requests fail until you add more or switch back to &ldquo;Wait for a slot&rdquo;.</p>
+              <p style="margin:0 0 24px 0;font-size:15px;line-height:1.55;color:#B8D0D8;">Every request the slow lane would delay, even briefly, then runs right away and is billed to your credits at standard pay-as-you-go rates. Requests are also billed when all your slots are busy. Requests sent with an X-Wait-For-Slot header still follow the header. If your credits run out, those requests fail until you add more or switch back to &ldquo;Wait for a slot&rdquo;.</p>
               <table role="presentation" cellspacing="0" cellpadding="0" border="0">
                 <tr>
                   <td style="background-color:#F76B57;border-radius:10px;">
@@ -116,11 +118,11 @@ const unlimitedLongWaitTipText = `Skip the slow-lane waits with credits.
 
 Some of your Unlimited requests had a long wait after very heavy use. Your plan still works and never charges extra by itself. If you want to skip the waits, you can pay for those requests with pay-as-you-go credits:
 
-1. Add credits in Console, under Plans & Billing.
+1. Add credits in Console, under Pricing & Billing.
 2. Under "When all slots are busy", choose "Overflow to PAYG credits".
 3. Tick "Also overflow when slow-lane paced" and save.
 
-Every request the slow lane would delay, even briefly, then runs right away and is billed to your credits at standard pay-as-you-go rates. Requests are also billed when all your slots are busy. If your credits run out, those requests fail until you add more or switch back to "Wait for a slot".
+Every request the slow lane would delay, even briefly, then runs right away and is billed to your credits at standard pay-as-you-go rates. Requests are also billed when all your slots are busy. Requests sent with an X-Wait-For-Slot header still follow the header. If your credits run out, those requests fail until you add more or switch back to "Wait for a slot".
 
 Open the setting: {{SettingURL}}
 
