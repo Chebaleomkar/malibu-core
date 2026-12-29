@@ -2857,3 +2857,373 @@ rl.on("line", (line) => {
 		t.Fatalf("expected prewarm session_closed=true to drop active session")
 	}
 }
+
+func TestWalletQueueWithConcurrencyAndTryAcquire(t *testing.T) {
+	q := NewWalletQueueWithConcurrency(3, 6)
+	if q.MaxConcurrency() != 3 {
+		t.Fatalf("MaxConcurrency=%d", q.MaxConcurrency())
+	}
+	tryRel, ok := q.TryAcquire()
+	if !ok || tryRel == nil {
+		t.Fatalf("expected TryAcquire on idle queue")
+	}
+	if _, ok := q.TryAcquire(); ok {
+		t.Fatalf("second TryAcquire succeeded at depth=%d", q.Depth())
+	}
+	tryRel()
+
+	rels := make([]func(), 3)
+	for i := range rels {
+		var err error
+		if rels[i], err = q.Acquire(context.Background()); err != nil {
+			t.Fatalf("Acquire %d: %v", i, err)
+		}
+	}
+	if _, ok := q.TryAcquire(); ok || q.Depth() != 3 {
+		t.Fatalf("unexpected TryAcquire/depth=%d", q.Depth())
+	}
+
+	queued := make(chan func(), 3)
+	for i := 0; i < 3; i++ {
+		go func() {
+			if rel, err := q.Acquire(context.Background()); err == nil {
+				queued <- rel
+			}
+		}()
+	}
+	for dl := time.Now().Add(2 * time.Second); q.Depth() < 6 && time.Now().Before(dl); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := q.Acquire(context.Background()); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("7th Acquire=%v", err)
+	}
+	for _, rel := range rels {
+		rel()
+	}
+	for i := 0; i < 3; i++ {
+		(<-queued)()
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < 80; iter++ {
+				if id%2 == 0 {
+					if rel, ok := q.TryAcquire(); ok {
+						rel()
+					}
+				} else if rel, err := q.Acquire(context.Background()); err == nil {
+					rel()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if q.Depth() != 0 {
+		t.Fatalf("depth=%d", q.Depth())
+	}
+}
+
+func TestServerPoolRunnerConcurrentSameModelSpreadsMinersAndFallsBackSingleMiner(t *testing.T) {
+	minerA, pubA := syntheticSS58(t, 42, 201)
+	minerB, pubB := syntheticSS58(t, 42, 202)
+	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"offer": map[string]any{"model": "qwen/qwen3-32b-fp8", "minEscrow": "5000000000000000000", "maxTokens": 4096}, "minerSignature": "0x01"})
+	}))
+	defer offerSrv.Close()
+
+	var singleMinerMode atomic.Bool
+	mkEntry := func(acct string, settled int) map[string]any {
+		return map[string]any{"account": acct, "status": "ok", "active": true, "keyBinding": map[string]any{"status": "bound"}, "model": "qwen/qwen3-32b-fp8", "minEscrow": "5000000000000000000", "uptime": map[string]any{"ready24h": 1.0}, "reliability": map[string]any{"settled": settled, "slashes": 0}, "endpoints": []map[string]any{{"origin": offerSrv.URL, "status": "ok"}}}
+	}
+	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		m := []map[string]any{mkEntry(minerA, 200)}
+		if !singleMinerMode.Load() {
+			m = append(m, mkEntry(minerB, 150))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"miners": m})
+	}))
+	defer catalogSrv.Close()
+
+	dir := t.TempDir()
+	script := filepath.Join(dir, "concurrent_mock_pool_worker.mjs")
+	src := `import readline from "node:readline";
+let evictions = 0, chSeq = 0, barrierWaiter = null;
+const canceledIds = new Set(), slotLocks = new Map(), liveCh = new Map();
+const emit = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+async function withSlot(key, fn) {
+  const prev = slotLocks.get(key) ?? Promise.resolve();
+  let rel; const next = new Promise((r) => { rel = r; });
+  const tail = prev.then(() => next); slotLocks.set(key, tail);
+  await prev;
+  try { return await fn(); } finally { rel(); if (slotLocks.get(key) === tail) slotLocks.delete(key); }
+}
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.op === "init") return emit({ id: m.id, ok: true });
+  if (m.op === "shutdown") { emit({ id: m.id, ok: true, pool_active_sessions: 0 }); process.exit(0); }
+  if (m.op === "evict") { evictions += 1; liveCh.delete(m.model + "\n" + m.miner); return emit({ id: m.id, ok: true, evicted: true, pool_active_sessions: liveCh.size }); }
+  if (m.op === "cancel") { canceledIds.add(m.targetId); return emit({ id: m.id, ok: true, canceled: true }); }
+  if (m.op === "turn") {
+    const prompt = m.chat?.messages?.[0]?.content ?? "", key = m.model + "\n" + m.miner;
+    if (prompt === "trigger-busy") return emit({ id: m.id, ok: false, code: "server_busy", message: "busy", failoverMiner: false });
+    withSlot(key, async () => {
+      if (canceledIds.delete(m.id)) return emit({ id: m.id, ok: false, code: "timeout", message: "canceled", failoverMiner: true, preserved_session: liveCh.has(key) });
+      if (prompt === "simul-barrier") {
+        if (!barrierWaiter) await new Promise((res) => { barrierWaiter = res; });
+        else { const r = barrierWaiter; barrierWaiter = null; r(); }
+      } else if (prompt === "fail-in-flight") {
+        await new Promise((r) => setTimeout(r, 45));
+        liveCh.delete(key);
+        return emit({ id: m.id, ok: false, code: "turn_failed", message: "failed", failoverMiner: true, session_closed: true, pool_active_sessions: liveCh.size });
+      } else if (prompt === "ignore-abort") {
+        await new Promise((r) => setTimeout(r, 90));
+      } else if (prompt === "single-hold") await new Promise((r) => setTimeout(r, 50));
+      let ch = liveCh.get(key), reused = true;
+      if (!ch) { ch = { id: ++chSeq, turns: 0 }; liveCh.set(key, ch); reused = false; }
+      ch.turns += 1;
+      emit({ id: m.id, ok: true, reply: "miner:" + m.miner + ":ch=" + ch.id + ":reused=" + reused + ":evicts=" + evictions, finish_reason: "stop", prompt_tokens: 10, completion_tokens: 5, reused, session_turns: ch.turns, pool_active_sessions: liveCh.size });
+    });
+  }
+});`
+	if err := os.WriteFile(script, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := testBridgeConfig(t, "", catalogSrv.URL, nil, nil)
+	cfg.Picker.Enabled, cfg.Catalog.PickURL, cfg.Catalog.CacheTTLSeconds = boolPtr(false), "", 1
+	cfg.Session.BadMinerTTLSeconds, cfg.Session.MaxQueueDepth = 60, 6
+	cfg.Session.Pool.Enabled, cfg.Session.Pool.MaxSessions, cfg.Session.Pool.MaxConcurrency = true, 3, 3
+	cfg.Session.Pool.ScriptPath, cfg.Session.Pool.JournalDir = script, filepath.Join(dir, "journal")
+	cfg.ApplyDefaults()
+
+	srv, err := NewServer(cfg, nil, NewSafeHTTPClient(5*time.Second, true), nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Close(cctx)
+	}()
+
+	hRec := httptest.NewRecorder()
+	srv.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	var hz map[string]any
+	if err := json.Unmarshal(hRec.Body.Bytes(), &hz); err != nil || hz["max_concurrency"] != float64(3) {
+		t.Fatalf("healthz max_concurrency=%v err=%v", hz["max_concurrency"], err)
+	}
+
+	doChatCtx := func(ctx context.Context, prompt string) (int, string) {
+		body := fmt.Sprintf(`{"model":"Qwen/Qwen3-32B-FP8","messages":[{"role":"user","content":%q}]}`, prompt)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	doChat := func(prompt string) (int, string) { return doChatCtx(context.Background(), prompt) }
+
+	type chatOut struct {
+		code int
+		body string
+	}
+	pr := srv.runner.(*PoolRunner)
+	if c, b := doChat("warm"); c != http.StatusOK || !strings.Contains(b, "miner:"+minerA) {
+		t.Fatalf("warm turn: %d %s", c, b)
+	}
+	_ = pr.Evict(context.Background(), "qwen/qwen3-32b-fp8", minerA)
+
+	for _, label := range []string{"cold-simultaneous", "warm-simultaneous"} {
+		gate := make(chan struct{})
+		r1, r2 := make(chan chatOut, 1), make(chan chatOut, 1)
+		go func() { <-gate; c, b := doChat("simul-barrier"); r1 <- chatOut{c, b} }()
+		go func() { <-gate; c, b := doChat("simul-barrier"); r2 <- chatOut{c, b} }()
+		close(gate)
+		var o1, o2 chatOut
+		select {
+		case o1 = <-r1:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s: peer 1 timed out", label)
+		}
+		select {
+		case o2 = <-r2:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s: peer 2 timed out", label)
+		}
+		if comb := o1.body + "\n" + o2.body; o1.code != http.StatusOK || o2.code != http.StatusOK || !strings.Contains(comb, "miner:"+minerA) || !strings.Contains(comb, "miner:"+minerB) {
+			t.Fatalf("%s: spread failed: %+v %+v", label, o1, o2)
+		}
+	}
+
+	if c, b := doChat("trigger-busy"); c != http.StatusTooManyRequests || !strings.Contains(b, `"code":"server_busy"`) || srv.selector.isBad(pubA) || srv.selector.isBad(pubB) || pr.ActiveSessions() != 2 {
+		t.Fatalf("429 server_busy failed: %d %s active=%d", c, b, pr.ActiveSessions())
+	}
+
+	waitBusy := func() {
+		for dl := time.Now().Add(2 * time.Second); len(pr.BusyMiners("qwen/qwen3-32b-fp8")) == 0 && time.Now().Before(dl); {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	setSelNow := func(ts time.Time) {
+		srv.selector.mu.Lock()
+		srv.selector.now = func() time.Time { return ts }
+		srv.selector.mu.Unlock()
+	}
+	_ = pr.Evict(context.Background(), "qwen/qwen3-32b-fp8", minerB)
+	singleMinerMode.Store(true)
+	curNow := time.Now().Add(5 * time.Minute)
+	setSelNow(curNow)
+
+	s1Ch, s2Ch := make(chan chatOut, 1), make(chan chatOut, 1)
+	go func() { c, b := doChat("single-hold"); s1Ch <- chatOut{c, b} }()
+	waitBusy()
+	go func() { c, b := doChat("single-follow"); s2Ch <- chatOut{c, b} }()
+	if s1, s2 := <-s1Ch, <-s2Ch; s1.code != http.StatusOK || s2.code != http.StatusOK || !strings.Contains(s1.body, "miner:"+minerA) || !strings.Contains(s2.body, "miner:"+minerA) {
+		t.Fatalf("single-miner fallback failed: %+v %+v", s1, s2)
+	}
+
+	failCh, replCh := make(chan chatOut, 1), make(chan chatOut, 1)
+	go func() { c, b := doChat("fail-in-flight"); failCh <- chatOut{c, b} }()
+	waitBusy()
+	go func() { c, b := doChat("queued-replacement"); replCh <- chatOut{c, b} }()
+	if fOut, rOut := <-failCh, <-replCh; fOut.code == http.StatusOK || rOut.code != http.StatusOK || !strings.Contains(rOut.body, ":reused=false:evicts=2") {
+		t.Fatalf("expected intact replacement: fail=%+v repl=%+v", fOut, rOut)
+	}
+	curNow = curNow.Add(20 * time.Minute)
+	setSelNow(curNow)
+	if c, b := doChat("verify-replacement-intact"); c != http.StatusOK || !strings.Contains(b, ":reused=true:evicts=2") {
+		t.Fatalf("replacement evicted: %d %s", c, b)
+	}
+
+	holdCh := make(chan chatOut, 1)
+	go func() { c, b := doChat("single-hold"); holdCh <- chatOut{c, b} }()
+	waitBusy()
+	cCtx, cCancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	_, _ = doChatCtx(cCtx, "queued-cancel")
+	cCancel()
+	if h := <-holdCh; h.code != http.StatusOK || srv.selector.isBad(pubA) {
+		t.Fatalf("queued cancel broke active slot: %d %s", h.code, h.body)
+	}
+	if _, ok := pr.LookupPooled("qwen/qwen3-32b-fp8"); !ok {
+		t.Fatalf("expected minerA warm")
+	}
+	if c, b := doChat("after-cancel"); c != http.StatusOK || !strings.Contains(b, ":reused=true:evicts=2") {
+		t.Fatalf("unexpected eviction after cancel: %d %s", c, b)
+	}
+
+	singleMinerMode.Store(false)
+	curNow = curNow.Add(5 * time.Minute)
+	setSelNow(curNow)
+	if c, b := doChat("warm-b"); c != http.StatusOK {
+		t.Fatalf("warm-b: %d %s", c, b)
+	}
+	srv.queue = NewWalletQueueWithConcurrency(1, 4)
+	tStart := time.Now()
+	abCtx, abCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	abCode, _ := doChatCtx(abCtx, "ignore-abort")
+	abCancel()
+	if abCode != http.StatusGatewayTimeout || time.Since(tStart) > 70*time.Millisecond || srv.queue.Depth() != 1 {
+		t.Fatalf("expected prompt 504 + retained permit: code=%d elapsed=%v depth=%d", abCode, time.Since(tStart), srv.queue.Depth())
+	}
+	nextStart := time.Now()
+	if c, b := doChat("after-unabortable"); c != http.StatusOK || time.Since(nextStart) < 40*time.Millisecond {
+		t.Fatalf("next request bypassed draining permit: code=%d elapsed=%v body=%s", c, time.Since(nextStart), b)
+	}
+	pr.activeMu.Lock()
+	replyAtLen, activeLen := len(pr.replyAt), len(pr.active)
+	pr.activeMu.Unlock()
+	if replyAtLen > activeLen {
+		t.Fatalf("tombstones leaked: %d > %d", replyAtLen, activeLen)
+	}
+}
+
+func TestPoolRunnerDelayedStatusReconciliationPreservesNewerSessions(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "delayed_status_worker.mjs")
+	src := `import readline from "node:readline";
+let releaseStatus = null, statusPending = false, doneWhileHeld = 0;
+const emit = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.op === "init") return emit({ id: m.id, ok: true });
+  if (m.op === "shutdown") { emit({ id: m.id, ok: true, pool_active_sessions: 0 }); process.exit(0); }
+  if (m.op === "status") {
+    statusPending = true;
+    (async () => {
+      await new Promise((res) => { releaseStatus = res; });
+      await new Promise((r) => setTimeout(r, 25));
+      emit({ id: m.id, ok: true, pool_active_sessions: 1, sessions: [{ model: "qwen/qwen3-14b", miner: "miner-bumped", turns: 1, last_used_at: 1000 }] });
+    })();
+  } else if (m.op === "turn") {
+    emit({ id: m.id, ok: true, reply: "ok", finish_reason: "stop", prompt_tokens: 4, completion_tokens: 2, session_turns: m.miner === "miner-bumped" ? 4 : 1, pool_active_sessions: 2 });
+    if (statusPending && ++doneWhileHeld >= 2) { const r = releaseStatus; releaseStatus = null; r?.(); }
+  }
+});`
+	if err := os.WriteFile(script, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testBridgeConfig(t, "", "", nil, nil)
+	cfg.Session.Pool.Enabled, cfg.Session.Pool.ScriptPath, cfg.Session.Pool.JournalDir = true, script, filepath.Join(dir, "journal")
+	cfg.ApplyDefaults()
+	pr, err := NewPoolRunner(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = pr.Close(cctx)
+	}()
+
+	now := time.Now()
+	mkCand := func(m, mod string) Candidate {
+		return Candidate{Miner: m, Endpoint: "https://" + m + ".example.invalid", Model: mod, EffectiveEscrowFLOP: 5, MaxTokens: 64}
+	}
+	staleC, bumpedC, newC := mkCand("miner-stale", "qwen/qwen3-8b"), mkCand("miner-bumped", "qwen/qwen3-14b"), mkCand("miner-new", "qwen/qwen3-32b-fp8")
+	chat := ChatTurnPayload{Messages: []map[string]any{{"role": "user", "content": "hi"}}}
+	if _, err := pr.RunDirectSession(context.Background(), SessionRequest{Candidate: bumpedC, Chat: chat}); err != nil {
+		t.Fatal(err)
+	}
+	pr.setActive(poolKey(staleC.Model, staleC.Miner), trackedPooledSession{candidate: staleC, turns: 1, lastUsed: now})
+
+	reapErr := make(chan error, 1)
+	go func() { reapErr <- pr.ReapExpired(context.Background()) }()
+	time.Sleep(20 * time.Millisecond)
+	for _, c := range []Candidate{bumpedC, newC} {
+		if _, err := pr.RunDirectSession(context.Background(), SessionRequest{Candidate: c, Chat: chat}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := <-reapErr; err != nil {
+		t.Fatal(err)
+	}
+	_, hasStale := pr.LookupPooled(staleC.Model)
+	gotNew, hasNew := pr.LookupPooled(newC.Model)
+	k := poolKey(bumpedC.Model, bumpedC.Miner)
+	pr.activeMu.Lock()
+	turns := pr.active[k].turns
+	pr.activeMu.Unlock()
+	if hasStale || !hasNew || gotNew.Miner != newC.Miner || turns != 4 {
+		t.Fatalf("reconcile mismatch: stale=%v new=%v turns=%d", hasStale, hasNew, turns)
+	}
+
+	pr.beginInFlight(k, 901, bumpedC)
+	pr.applyWorkerActive(k, 20, trackedPooledSession{candidate: bumpedC, turns: 6, lastUsed: now}, false)
+	pr.applyWorkerActive(k, 19, trackedPooledSession{candidate: bumpedC, turns: 5, lastUsed: now}, false)
+	pr.activeMu.Lock()
+	got6 := pr.active[k].turns
+	pr.activeMu.Unlock()
+	pr.applyWorkerDelete(k, 22)
+	pr.applyWorkerActive(k, 21, trackedPooledSession{candidate: bumpedC, turns: 7, lastUsed: now}, false)
+	pr.endInFlight(k, 901)
+	pr.activeMu.Lock()
+	_, tombstone := pr.replyAt[k]
+	pr.activeMu.Unlock()
+	if _, ok := pr.LookupPooled(bumpedC.Model); got6 != 6 || ok || tombstone {
+		t.Fatalf("out-of-order failed: got6=%d ok=%v tombstone=%v", got6, ok, tombstone)
+	}
+}

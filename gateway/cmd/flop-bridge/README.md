@@ -34,8 +34,16 @@ compute channels with FLOP miners.
      `PendingAck` and zero-turn post-open failure waits so interactive requests
      fail over immediately (`miner_rejected`) instead of blocking on-chain
      refund deadlines (logging `channel` + `refundable_after_block` for cleanup).
-   - Serializes chain turns per buyer wallet in a bounded queue
-     (`session.max_queue_depth`) so Substrate nonces never race.
+   - Serializes single-turn direct sessions (`session.pool.enabled: false`,
+     `max_concurrency: 1`) within `session.max_queue_depth`.
+   - With `session.pool.enabled: true` (`pool_worker.mjs`), runs up to
+     `session.pool.max_concurrency` (default `max_sessions`) concurrent
+     off-chain `/session/turn` and `/session/close` calls across distinct
+     `(model, miner)` channels on one wallet while serializing on-chain spends
+     (`openChannel*`, `topUpEscrow`), atomically claiming idle miners
+     (`TryClaimPooled`, `TryClaimCandidate`, `BusyMiners`), exposing
+     `max_concurrency` on `GET /healthz`, and returning HTTP `429`
+     (`rate_limit_error`, `code: "server_busy"`) when saturated.
    - Enforces `session.balance_floor_flop` and `session.max_fee_multiplier`
      fail-closed before opening channels.
    - Validates miner endpoints (`https://` public IPs/hosts only) against SSRF.

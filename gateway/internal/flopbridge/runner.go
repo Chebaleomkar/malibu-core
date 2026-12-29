@@ -56,6 +56,7 @@ type ChatTurnPayload struct {
 type SessionRequest struct {
 	Candidate Candidate
 	Chat      ChatTurnPayload
+	claimID   int64
 }
 
 // SessionResult holds the verified output and token accounting of a FLOP turn.
@@ -78,6 +79,7 @@ type SessionError struct {
 	Message              string
 	HTTPStatus           int
 	FailoverMiner        bool
+	SessionClosed        bool
 	ChannelID            string
 	RefundableAfterBlock uint64
 }
@@ -282,6 +284,15 @@ func mapRunnerError(out runnerOutputEnvelope) *SessionError {
 	code := strings.TrimSpace(out.Code)
 	channelID := strings.TrimSpace(out.ChannelID)
 	switch code {
+	case "server_busy":
+		return &SessionError{
+			Code:                 code,
+			Message:              scrubErrorText(out.Message, "all pooled FLOP session slots are busy"),
+			HTTPStatus:           http.StatusTooManyRequests,
+			FailoverMiner:        false,
+			ChannelID:            channelID,
+			RefundableAfterBlock: out.RefundableAfterBlock,
+		}
 	case "insufficient_balance", "fee_too_high":
 		return &SessionError{
 			Code:                 code,

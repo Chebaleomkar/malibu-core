@@ -183,11 +183,54 @@ session:
 	if !cfg.FlopMesh.IsEnabled() || cfg.FlopMesh.MinersURL != DefaultFlopMeshMinersURL || cfg.FlopMesh.NetworkMapURL != DefaultFlopMeshNetworkMapURL {
 		t.Fatalf("unexpected default FlopMesh config: %+v", cfg.FlopMesh)
 	}
-	if cfg.Session.Pool.Enabled || cfg.Session.Pool.MaxTurnsPerSession != 20 || cfg.Session.Pool.MaxSessions != 3 || cfg.Session.Pool.WindowSeconds != 1800 || cfg.Session.Pool.MaxLockSeconds != 14400 {
+	if cfg.Session.Pool.Enabled || cfg.Session.Pool.MaxTurnsPerSession != 20 || cfg.Session.Pool.MaxSessions != 3 || cfg.Session.Pool.MaxConcurrency != 3 || cfg.Session.Pool.WindowSeconds != 1800 || cfg.Session.Pool.MaxLockSeconds != 14400 {
 		t.Fatalf("unexpected default PoolConfig: %+v", cfg.Session.Pool)
 	}
 	if len(cfg.Session.Pool.PrewarmModels) != 0 || cfg.Session.Pool.PrewarmIntervalSeconds != 60 || cfg.Session.Pool.PrewarmMaxOpensPerHour != 4 {
 		t.Fatalf("unexpected default PoolConfig prewarm settings: %+v", cfg.Session.Pool)
+	}
+
+	loadYAML := func(name, s string) Config {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := LoadConfig(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	if sc := loadYAML("s.yaml", cfgYAML+"  pool:\n    enabled: true\n    max_sessions: 12\n"); sc.Session.Pool.MaxConcurrency != 12 || sc.Session.MaxQueueDepth != 12 {
+		t.Fatalf("got %d/%d", sc.Session.Pool.MaxConcurrency, sc.Session.MaxQueueDepth)
+	}
+	for _, bc := range []int{0, 4} {
+		b := cfg
+		b.Session.Pool.Enabled, b.Session.Pool.MaxSessions, b.Session.Pool.MaxConcurrency = true, 3, bc
+		if err := b.Validate(); err == nil || !strings.Contains(err.Error(), "session.pool.max_concurrency") {
+			t.Fatalf("conc %d: %v", bc, err)
+		}
+	}
+	bqd := cfg
+	bqd.Session.Pool.Enabled, bqd.Session.Pool.MaxSessions, bqd.Session.Pool.MaxConcurrency, bqd.Session.MaxQueueDepth = true, 4, 4, 3
+	if err := bqd.Validate(); err == nil || !strings.Contains(err.Error(), "session.max_queue_depth must be >= session.pool.max_concurrency") {
+		t.Fatalf("qd: %v", err)
+	}
+	for _, sfx := range []string{"  max_queue_depth: 0\n", "  max_queue_depth: null\n"} {
+		if c := loadYAML("z.yaml", cfgYAML+sfx); c.Session.MaxQueueDepth != 8 {
+			t.Fatalf("sfx %q: %d", sfx, c.Session.MaxQueueDepth)
+		}
+	}
+	dd := DefaultConfig()
+	dd.APIKey, dd.Wallet, dd.Session.Pool.Enabled = "k", WalletConfig{URI: "//Alice"}, true
+	if err := dd.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if c := loadYAML("sq.yaml", cfgYAML+"  max_queue_depth: 2\n  pool:\n    enabled: true\n    max_sessions: 3\n"); c.Session.Pool.MaxConcurrency != 2 {
+		t.Fatalf("clamped=%d", c.Session.Pool.MaxConcurrency)
+	}
+	if ns := loadYAML("ns.yaml", "listen: 127.0.0.1:8791\napi_key: env:TEST_FLOP_BRIDGE_KEY\nnetwork: testnet\nrpc_url: wss://testnet.flop.network\nwallet:\n  uri: env:TEST_FLOP_WALLET_URI\n"); ns.Session.MaxQueueDepth != 8 || ns.Session.Pool.MaxConcurrency != 3 {
+		t.Fatalf("ns=%+v", ns.Session)
 	}
 
 	// PrewarmModels validation.
