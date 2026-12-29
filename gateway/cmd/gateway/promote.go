@@ -78,6 +78,15 @@ func runPromote(ctx context.Context, configPath string, getenv func(string) stri
 		fmt.Fprintf(stderr, "promote: %v\n", err)
 		return exitFailed
 	}
+	retired, err := parseRetireDatabases(getenv(envRetireDatabases))
+	if err != nil {
+		fmt.Fprintf(stderr, "promote: invalid %s: %v\n", envRetireDatabases, err)
+		return exitFailed
+	}
+	if err := validateRetireDatabases(replicationOptions{RetireDatabases: retired}, dbs); err != nil {
+		fmt.Fprintf(stderr, "promote: %v\n", err)
+		return exitFailed
+	}
 	caddyDataDir := strings.TrimSpace(getenv(envCaddyDataDir))
 	return runPromoteDBsWithCerts(ctx, dbs, caddyDataDir, dryRun, minGen, stdout, stderr)
 }
@@ -186,6 +195,10 @@ func runSyncFinal(ctx context.Context, configPath string, getenv func(string) st
 		fmt.Fprintf(stderr, "sync-final: %v\n", err)
 		return exitFailed
 	}
+	if err := validateRetireDatabases(repl, dbs); err != nil {
+		fmt.Fprintf(stderr, "sync-final: %v\n", err)
+		return exitFailed
+	}
 	return runSyncFinalWithOpts(ctx, repl, dbs, stdout, stderr)
 }
 
@@ -194,6 +207,7 @@ func fetchAndVerifyFencedManifest(
 	client *http.Client,
 	peerURL string,
 	names []string,
+	standbyRetire []string,
 	wantCerts bool,
 	initialGens map[string]string,
 	phase string,
@@ -218,9 +232,28 @@ func fetchAndVerifyFencedManifest(
 		fmt.Fprintf(stderr, "sync-final refused (%s): primary still has %d pending/unhealthy settlement journal effects\n", phase, manifest.JournalPending)
 		return manifest, false
 	}
-	if !slices.Equal(manifest.Configured, names) {
-		fmt.Fprintf(stderr, "sync-final refused (%s): configured database mismatch (primary=%v standby=%v)\n", phase, manifest.Configured, names)
+	if _, errCode := validateRetireManifest(manifest, names, standbyRetire); errCode != "" {
+		fmt.Fprintf(stderr, "sync-final refused (%s): invalid manifest or retire configuration (%s)\n", phase, errCode)
 		return manifest, false
+	}
+	if len(standbyRetire) == 0 {
+		if !slices.Equal(manifest.Configured, names) {
+			fmt.Fprintf(stderr, "sync-final refused (%s): configured database mismatch (primary=%q standby=%q)\n", phase, manifest.Configured, names)
+			return manifest, false
+		}
+	} else {
+		for _, name := range names {
+			if !slices.Contains(manifest.Configured, name) {
+				fmt.Fprintf(stderr, "sync-final refused (%s): primary does not configure standby database %q (primary=%q standby=%q)\n", phase, name, manifest.Configured, names)
+				return manifest, false
+			}
+		}
+		for _, name := range manifest.Configured {
+			if !slices.Contains(names, name) && !slices.Contains(standbyRetire, name) {
+				fmt.Fprintf(stderr, "sync-final refused (%s): configured database mismatch (primary=%q standby=%q retired=%q)\n", phase, manifest.Configured, names, standbyRetire)
+				return manifest, false
+			}
+		}
 	}
 	for _, name := range names {
 		if !slices.Contains(manifest.Databases, name) {
@@ -265,6 +298,10 @@ func runSyncFinalWithOpts(ctx context.Context, repl replicationOptions, dbs map[
 // reads its copy again, which takes as long as the database is large while no
 // primary serves.
 func runSyncFinalCore(ctx context.Context, repl replicationOptions, dbs map[string]string, following map[string]*replica.Follower, stderr io.Writer) (syncFinalSummary, error) {
+	if err := validateRetireDatabases(repl, dbs); err != nil {
+		fmt.Fprintf(stderr, "sync-final: %v\n", err)
+		return syncFinalSummary{}, err
+	}
 	id, err := repl.peerIdentity()
 	if err != nil {
 		fmt.Fprintf(stderr, "sync-final: peer identity: %v\n", err)
@@ -274,7 +311,7 @@ func runSyncFinalCore(ctx context.Context, repl replicationOptions, dbs map[stri
 	names := sortedMapKeys(dbs)
 	wantCerts := repl.CaddyDataDir != ""
 
-	initialManifest, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, wantCerts, nil, "pre-sync", stderr)
+	initialManifest, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, repl.RetireDatabases, wantCerts, nil, "pre-sync", stderr)
 	if !ok {
 		return syncFinalSummary{}, errors.New("primary manifest pre-sync verification failed")
 	}
@@ -321,8 +358,14 @@ func runSyncFinalCore(ctx context.Context, repl replicationOptions, dbs map[stri
 				name, copyID.String(), known, err, initialGens[name])
 			return syncFinalSummary{}, fmt.Errorf("local copy identity for %s does not match pre-sync primary generation", name)
 		}
-		if _, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, wantCerts, initialGens, "post-"+name, stderr); !ok {
+		postManifest, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, repl.RetireDatabases, wantCerts, initialGens, "post-"+name, stderr)
+		if !ok {
 			return syncFinalSummary{}, fmt.Errorf("primary manifest post-%s verification failed", name)
+		}
+		if !slices.Equal(postManifest.Configured, initialManifest.Configured) || !slices.Equal(postManifest.Retired, initialManifest.Retired) {
+			fmt.Fprintf(stderr, "sync-final refused (post-%s): primary manifest changed mid-sync (configured=%q->%q retired=%q->%q)\n",
+				name, initialManifest.Configured, postManifest.Configured, initialManifest.Retired, postManifest.Retired)
+			return syncFinalSummary{}, fmt.Errorf("primary manifest changed during post-%s verification", name)
 		}
 		summary.Databases[name] = st
 	}
@@ -334,8 +377,14 @@ func runSyncFinalCore(ctx context.Context, repl replicationOptions, dbs map[stri
 			fmt.Fprintf(stderr, "sync-final: cert sync failed: %v\n", err)
 			return syncFinalSummary{}, fmt.Errorf("cert sync failed: %w", err)
 		}
-		if _, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, wantCerts, initialGens, "post-certs", stderr); !ok {
+		postManifest, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, repl.RetireDatabases, wantCerts, initialGens, "post-certs", stderr)
+		if !ok {
 			return syncFinalSummary{}, errors.New("primary manifest post-certs verification failed")
+		}
+		if !slices.Equal(postManifest.Configured, initialManifest.Configured) || !slices.Equal(postManifest.Retired, initialManifest.Retired) {
+			fmt.Fprintf(stderr, "sync-final refused (post-certs): primary manifest changed mid-sync (configured=%q->%q retired=%q->%q)\n",
+				initialManifest.Configured, postManifest.Configured, initialManifest.Retired, postManifest.Retired)
+			return syncFinalSummary{}, errors.New("primary manifest changed during post-certs verification")
 		}
 		summary.Certs = &cst
 	}

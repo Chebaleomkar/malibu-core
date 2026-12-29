@@ -150,6 +150,13 @@ func main() {
 			slog.Error("invalid replication options", "error", err)
 			os.Exit(1)
 		}
+		if err := validateRetireDatabases(repl, replDBs); err != nil {
+			slog.Error("invalid replication options", "error", err)
+			os.Exit(1)
+		}
+		if repl.Auto && len(repl.RetireDatabases) > 0 {
+			slog.Warn("replication: retired database files are preserved on disk; remove stale files/sidecars before re-enabling a retired database", "retired", repl.RetireDatabases)
+		}
 	}
 	if repl.Role != roleOff {
 		if _, err := repl.peerIdentity(); err != nil {
