@@ -1,9 +1,11 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.217 (2026-12-29, account deletion by the owner)
+**Version:** 0.9.218 (2026-12-29, account deletion by the owner)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
 
-**Change log v0.9.217 (2026-12-29):** New `SPEC-006-R047` and §5.16a: an owner can delete their account in the Console after proving a fresh sign-in (`GET`/`POST /v1/account/deletion` and its wallet and email proof routes). An API key alone never deletes. New error codes `deletion_sign_in_required`, `deletion_wallet_mismatch`, `account_deleted`, `account_deletion_changed`, `account_deletion_needs_support` and `promo_sign_in_held`. A deletion that billing refuses after the account is shut, a staff one included, opens an urgent support ticket. After any deletion, staff ones included, a sign-in of the deleted account opens accounts without free offers for 30 days. Additive tables `account_deletion_tickets`, `deleted_sign_in_holds` and `sign_in_hold_accounts`.
+**Change log v0.9.218 (2026-12-29):** New `SPEC-006-R047` and §5.16a: an owner can delete their account in the Console after proving a fresh sign-in (`GET`/`POST /v1/account/deletion` and its wallet and email proof routes). An API key alone never deletes. New error codes `deletion_sign_in_required`, `deletion_wallet_mismatch`, `account_deleted`, `account_deletion_changed`, `account_deletion_needs_support` and `promo_sign_in_held`. A deletion that billing refuses after the account is shut, a staff one included, opens an urgent support ticket. After any deletion, staff ones included, a sign-in of the deleted account opens accounts without free offers for 30 days. Additive tables `account_deletion_tickets`, `deleted_sign_in_holds` and `sign_in_hold_accounts`.
+
+**Change log v0.9.217 (2026-12-29):** Adds `POST /admin/support/grants/lookup` behind the same dedicated `support.grant_token` bearer and `supportGrantLimits` limiter (`20/min`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `1 KiB` body cap, strict duplicate-key/case-sensitive JSON `{"email"}`, `2s` query timeout). Performs a single-query, snapshot-consistent exact case-insensitive match against `account_identities.email` via `readStore()` backed by the new idempotent partial expression index `idx_account_identities_lower_email` (`CREATE INDEX IF NOT EXISTS`). Returns `{"matches":[{"account_id","status","created_at","providers","unverified"}],"has_more":bool}` (up to 10 matches, sorting active and verified accounts before blocked and `instant_email`-only unverified matches). No Coordinator changes required.
 
 **Change log v0.9.216 (2026-12-29):** `POST /v1/balance/stripe/checkout` also accepts `{"plan":"unlimited","wallet":"alipay"|"wechat_pay","seats"?: number}` (SPEC-005 v0.6.103). It needs the same recoverable sign-in as every Unlimited purchase (`403 unlimited_sign_in_required`), answers `plan` and `seats` with the session, and relays `400 invalid_seats`, `409 plan_already_active`, `409 plan_sold_out`, `409 mode_unavailable`, `409 balance_owed` and `503 plan_sales_closed`. Adds the `unlimited_renewal_reminder` email: one message per balance-funded period within 3 days of its end, honouring the notification opt-out; `notifications.unlimited_renewal_reminder_disabled` turns it off.
 
@@ -1054,7 +1056,7 @@ changing them:
 - `SPEC-006-R045` — Permanent account deletion by an operator (§5.16,
   v0.9.200).
 - `SPEC-006-R047` — Permanent account deletion by its owner and the 30-day
-  sign-in hold (§5.16a, v0.9.217).
+  sign-in hold (§5.16a, v0.9.218).
 - `SPEC-006-R046` — App Attest guest chat and the free lane for the Malibu
   iPhone app (v0.9.204, default off).
 - `SPEC-006-R036` — Signed RAM-only dynamic gateway runtime policy plane:
