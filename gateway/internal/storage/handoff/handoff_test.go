@@ -200,6 +200,7 @@ func TestStoreCallsThePeerAfterTheHandover(t *testing.T) {
 // excluded preserves live zero-wait handoff parity.
 var nonAnswerSentinels = map[string]bool{
 	"ErrAccountDeletionStarted": true,
+	"ErrDeletionTicketInvalid":  true,
 	"ErrAccountInactive":        true,
 	"ErrAccountLinkAmbiguous":   true,
 	"ErrAppleTokenReused":       true,

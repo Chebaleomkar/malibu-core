@@ -82,6 +82,22 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	s.handleOAuthCallback(s.googleOAuthFlow(), w, r)
 }
 
+func (flow oauthFlowConfig) actionAllowed(action string) bool {
+	switch action {
+	case "", "mint", oauthActionDeleteAccount:
+		return true
+	case oauthActionSellerBind:
+		return flow.allowSeller
+	}
+	return false
+}
+
+// ticketAction reports an action that returns a ticket in the URL fragment,
+// which only a web page may receive.
+func ticketAction(action string) bool {
+	return action == oauthActionSellerBind || action == oauthActionDeleteAccount
+}
+
 type oauthPKCEStore interface {
 	StoreOAuthStatePKCE(ctx context.Context, state storage.OAuthState, maxPerIP int, now time.Time, codeChallenge string) error
 	ConsumeOAuthStatePKCE(ctx context.Context, stateHash []byte, sessionID string, now time.Time) (string, string, string, string, error)
@@ -134,11 +150,13 @@ func (s *Server) handleOAuthStart(flow oauthFlowConfig, w http.ResponseWriter, r
 	// `?action=seller_bind` (GitHub only, SPEC-056) proves a fresh GitHub sign-in
 	// for a seller's first payout wallet bind: the callback returns a short-lived
 	// seller bind ticket instead of a key.
+	// `?action=delete_account` proves a fresh sign-in for account deletion: the
+	// callback returns a deletion ticket and never creates an account or key.
 	// The action is bound to the OAuthState row (not a sibling cookie) so it
 	// is single-use, state-linked, and impossible to leak across parallel
 	// flows or stick around after an early callback failure.
 	action := r.URL.Query().Get("action")
-	if action != "" && action != "mint" && !(flow.allowSeller && action == oauthActionSellerBind) {
+	if !flow.actionAllowed(action) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_action_unknown", "Unknown OAuth action")
 		return
 	}
@@ -153,7 +171,7 @@ func (s *Server) handleOAuthStart(flow oauthFlowConfig, w http.ResponseWriter, r
 	}
 	codeChallenge := strings.TrimSpace(r.URL.Query().Get("code_challenge"))
 	codeChallengeMethod := strings.TrimSpace(r.URL.Query().Get("code_challenge_method"))
-	if isCustomSchemeURL(returnTo) && action == oauthActionSellerBind {
+	if isCustomSchemeURL(returnTo) && ticketAction(action) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "Custom-scheme callbacks are not allowed for this action")
 		return
 	}
@@ -246,11 +264,11 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "OAuth return URL is not allowed")
 		return
 	}
-	if isCustomSchemeURL(returnTo) && (action == oauthActionSellerBind || codeChallenge == "") {
+	if isCustomSchemeURL(returnTo) && (ticketAction(action) || codeChallenge == "") {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_pkce_required", "PKCE S256 code_challenge is required for custom-scheme callbacks")
 		return
 	}
-	if action != "" && action != "mint" && !(flow.allowSeller && action == oauthActionSellerBind) {
+	if !flow.actionAllowed(action) {
 		s.redirectOAuthReturn(w, r, returnTo, "oauth_action_unknown")
 		return
 	}
@@ -279,6 +297,10 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 	keyAction := ""
 	isNewAccount := false
 	account, err := s.store.LookupAccountByIdentity(r.Context(), flow.provider, identity.ProviderUserID)
+	if action == oauthActionDeleteAccount {
+		s.finishDeletionSignIn(w, r, returnTo, account, err)
+		return
+	}
 	if err == nil && account.Status == "blocked" {
 		// Its keys cannot be used, and a deletion may be waiting on a dispute.
 		s.redirectOAuthReturn(w, r, returnTo, "account_blocked")
@@ -358,6 +380,10 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 			issueKey = true
 			keyAction = "mint"
 		}
+	}
+	if _, err := s.applySignInHold(r.Context(), account.AccountID, flow.provider, identity.ProviderUserID, identity.Email); err != nil {
+		s.redirectOAuthReturn(w, r, returnTo, "account_lookup_failed")
+		return
 	}
 	// The seller bind ticket rides in the URL fragment, which browsers never
 	// send to a server, so it stays out of access logs.
@@ -859,7 +885,7 @@ func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter
 
 // oauthReturnParams are the values only the callback may put on return_to;
 // a caller-supplied return_to never carries them through.
-var oauthReturnParams = []string{"handoff", "seller_bind", "seller_bind_error", "error"}
+var oauthReturnParams = []string{"handoff", "seller_bind", "seller_bind_error", "delete_ticket", "error"}
 
 // returnTarget parses an allowlisted return_to and drops any preset
 // oauthReturnParams from its query and fragment.

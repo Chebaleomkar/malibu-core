@@ -348,3 +348,91 @@ func (s *Service) cancelClosedSubscription(ctx context.Context, us UnlimitedCard
 	// The webhook also records this; do not depend on its delivery.
 	return s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, 0)
 }
+
+// latePaymentStore is the part of billing.Store that finds payments credited
+// after their account was closed.
+type latePaymentStore interface {
+	LateStripePayments(ctx context.Context, paymentIntentID string) ([]billing.LateStripePayment, error)
+}
+
+var _ latePaymentStore = (*billing.Store)(nil)
+
+const (
+	latePaymentSweepEvery = 24 * time.Hour
+	latePaymentSweepLimit = 20 * time.Second
+	refundReasonClosed    = "account_closed"
+)
+
+// refundLatePayment gives back a payment that reached a closed account: the
+// owner can neither see nor spend it. The credit goes with the charge.refunded
+// event. An error makes Stripe send the event again.
+func (s *Service) refundLatePayment(ctx context.Context, paymentIntentID string) error {
+	ls, ok := s.store.(latePaymentStore)
+	if !ok || paymentIntentID == "" {
+		return nil
+	}
+	late, err := ls.LateStripePayments(ctx, paymentIntentID)
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("payment_intent_id", paymentIntentID).Msg("late payment lookup failed")
+		return err
+	}
+	for _, p := range late {
+		if _, err := s.refundLate(ctx, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// refundLate returns why the payment stays here for an operator, "" once
+// Stripe has the refund, or an error worth another try.
+func (s *Service) refundLate(ctx context.Context, p billing.LateStripePayment) (string, error) {
+	if p.DebtCredits > 0 {
+		return "settled_debt", nil
+	}
+	err := s.stripeClient.RefundPaymentIntent(ctx, p.PaymentIntentID, stripeTopUpProduct, refundReasonClosed, "closed-refund:"+p.PaymentIntentID)
+	var apiErr *stripeAPIError
+	switch {
+	case err == nil:
+		s.cfg.Logger.Info().Str("event", "late_payment_refunded").Str("payment_intent_id", p.PaymentIntentID).Msg("payment to a closed account refunded")
+	case errors.As(err, &apiErr) && apiErr.Code == "charge_already_refunded":
+		return "refund_not_recorded", nil
+	case errors.As(err, &apiErr) && apiErr.Code == "charge_disputed":
+		return "disputed", nil
+	default:
+		s.cfg.Logger.Warn().Err(err).Str("payment_intent_id", p.PaymentIntentID).Msg("refund of a payment to a closed account failed; retrying")
+		return "refund_failed", err
+	}
+	return "", nil
+}
+
+// sweepLatePayments tries the refunds again that the webhooks did not get
+// through, once a day, and reports what is still here a day after the payment.
+// It also finds a payment that was credited without a webhook.
+func (s *Service) sweepLatePayments(ctx context.Context) {
+	ls, ok := s.store.(latePaymentStore)
+	now := s.now()
+	if !ok || !s.stripeOpen() || (!s.latePaymentsSweptAt.IsZero() && now.Sub(s.latePaymentsSweptAt) < latePaymentSweepEvery) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, latePaymentSweepLimit)
+	defer cancel()
+	late, err := ls.LateStripePayments(ctx, "")
+	if err != nil {
+		if ctx.Err() == nil {
+			s.cfg.Logger.Warn().Err(err).Msg("late payments lookup failed; retrying")
+		}
+		return
+	}
+	s.latePaymentsSweptAt = now
+	for _, p := range late {
+		reason := "refund_failed"
+		if ctx.Err() == nil {
+			reason, _ = s.refundLate(ctx, p)
+		}
+		if reason != "" && now.Sub(p.CreditedAt) >= latePaymentSweepEvery {
+			s.cfg.Logger.Warn().Str("event", "late_payment_unreturned").Str("severity", "WARN").Str("payment_intent_id", p.PaymentIntentID).
+				Str("reason", reason).Str("credited_at_utc", p.CreditedAt.UTC().Format(time.RFC3339)).Str("ts_utc", now.UTC().Format(time.RFC3339Nano)).Send()
+		}
+	}
+}

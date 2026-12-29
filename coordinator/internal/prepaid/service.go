@@ -198,6 +198,8 @@ type Service struct {
 	background          sync.WaitGroup
 	cardHoldReport      sync.Mutex
 	cardHoldsReportedAt time.Time
+	// latePaymentsSweptAt belongs to the tick.
+	latePaymentsSweptAt time.Time
 	// emailFillCooldown limits best-effort Stripe customer email fills on
 	// existing customers (repeat checkout and auto-recharge PATCH) so repeated
 	// requests cannot amplify Stripe API calls.
@@ -386,6 +388,7 @@ func (s *Service) tick(ctx context.Context) {
 	}
 	if cs, ok := s.store.(AccountClosureStore); ok {
 		s.reconcileAccountClosures(ctx, cs)
+		s.sweepLatePayments(ctx)
 	}
 	s.reportCardHoldsIfDue(ctx)
 	if us, ok := s.store.(interface {

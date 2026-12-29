@@ -547,6 +547,21 @@ because of a payment.
 is in dispute. New card top-ups of that account are refused; look at its recent
 use.
 
+**`late_payment_unreturned`.** A payment reached an account after it was closed
+for good and is still here a day later. The event repeats once a day until the
+refund is recorded. By `reason`:
+- `refund_failed`: the refund is tried again every day. Look up the payment at
+  Stripe for the cause, such as too little balance there.
+- `settled_debt`: part of it paid an amount the account owed. Refund the rest at
+  Stripe by hand.
+- `refund_not_recorded`: Stripe has refunded it. Send its `charge.refunded` event
+  again.
+- `disputed`: answer the dispute at Stripe.
+
+**`stripe_refund_failed`.** Stripe could not deliver a refund, for example because
+the card or wallet is closed. The ledger already counts it as refunded. Arrange
+another way with the customer.
+
 **`stripe_outcome_pending`** as `last_error_code` of an auto-recharge: Stripe gave no
 clear answer to an earlier charge, and the account is not charged until its outcome
 is known. It ends by itself, at the latest about a day after the charge was sent.
@@ -558,6 +573,14 @@ that `attempt_id` in its metadata at Stripe:
 - paid and refunded or disputed: send its events again from Stripe, first
   `payment_intent.succeeded`, then the refund or dispute event. They record the
   payment, and the attempt ends.
+
+**After a database restore.** The backup may hold accounts that were closed after
+it was taken. In this order, before the gateway serves customers:
+1. Send the Stripe payment, refund and dispute events since the backup again.
+2. Then close those accounts again (SPEC-005 §2.1i).
+
+The other way round, a payment recorded after the closure counts as late and is
+refunded by itself, also when the customer spent it before the restore.
 
 ### 8.1 First deploy of this version
 
@@ -610,6 +633,31 @@ An earlier binary computes the provider earnings cache from the start, and this
 version does so again when it returns, unless no credit is marked as card-funded
 yet. Until that is done, `/providers/{id}/earnings` is slower and the waiting
 amounts are left out.
+
+### 8.3 First deploy with refunds for closed accounts (SPEC-005 v0.6.105)
+
+The coordinator and the gateway can go in either order. Before the coordinator:
+1. Its first start refunds the payments that reached an account after it was closed
+   and are still here. List them (read only):
+   ```sql
+   SELECT p.payment_intent_id, p.account_id, p.credited_credits, p.refunded_credits,
+          p.clawback_offset_credits, p.created_at_utc, x.closed_at_utc
+     FROM account_closures x JOIN prepaid_stripe_payments p ON p.account_id = x.account_id
+    WHERE p.refunded_credits < p.credited_credits - p.clawback_offset_credits
+      AND julianday(p.created_at_utc) >= julianday(x.closed_at_utc)
+      AND NOT EXISTS (SELECT 1 FROM prepaid_stripe_disputes d
+                       WHERE d.payment_intent_id = p.payment_intent_id
+                         AND d.status IN ('open', 'lost'));
+   ```
+   Those with `clawback_offset_credits` above 0 are only reported, not refunded. Before this version a debt settled by a won
+   dispute was not written there: for a listed payment with a `won` dispute, check
+   the account's ledger, and treat it as in step 2 if it settled a debt.
+2. Look for payments that were already paid back outside Stripe; they would be paid
+   twice. If there is one, do not deploy, and escalate: nothing here can leave out a
+   single payment.
+3. Subscribe the Stripe endpoint to `refund.failed`. Without it
+   `stripe_refund_failed` never fires.
+4. Add alert matchers for `late_payment_unreturned` and `stripe_refund_failed`.
 
 ---
 

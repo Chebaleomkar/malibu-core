@@ -212,7 +212,11 @@ func (s *Store) checkIssuanceCapsTx(ctx context.Context, tx *immediateTx, window
 		if c.Key == "" {
 			return errors.New("signup issuance: reservation key is empty")
 		}
-		n, err := s.issuanceCountTx(ctx, tx, c.Surface, c.Key, windowStart)
+		since := windowStart
+		if !c.Since.IsZero() {
+			since = encodeTime(c.Since.UTC())
+		}
+		n, err := s.issuanceCountTx(ctx, tx, c.Surface, c.Key, since)
 		if err != nil {
 			return err
 		}
@@ -258,6 +262,16 @@ func insertIssuanceTx(ctx context.Context, tx *immediateTx, surface, key string,
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO public_issuance_events(surface, client_ip, created_at)
 		VALUES(?, ?, ?)`, surface, key, encodeTime(at.UTC()))
+	return err
+}
+
+// ReleaseIssuance gives back one reservation of key on surface made at the given
+// time.
+func (s *Store) ReleaseIssuance(ctx context.Context, surface, key string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM public_issuance_events WHERE rowid = (
+			SELECT rowid FROM public_issuance_events
+			WHERE surface = ? AND client_ip = ? AND created_at = ? LIMIT 1)`, surface, key, encodeTime(at.UTC()))
 	return err
 }
 

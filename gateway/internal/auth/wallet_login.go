@@ -254,6 +254,21 @@ func NewWalletAuthChallengeNonce() (string, error) {
 
 // FormatWalletAuthMessage constructs the deterministic domain-bound sign-in statement for Solana SIWS or EVM SIWE.
 func FormatWalletAuthMessage(chain, address, domain, uri, nonce string, issuedAt, expiresAt time.Time) (string, error) {
+	return formatWalletMessage(walletSignInStatement, chain, address, domain, uri, nonce, issuedAt, expiresAt)
+}
+
+// FormatWalletDeletionMessage is the same envelope with a statement that says
+// the signature allows deleting the account.
+func FormatWalletDeletionMessage(chain, address, domain, uri, nonce string, issuedAt, expiresAt time.Time) (string, error) {
+	return formatWalletMessage(walletDeletionStatement, chain, address, domain, uri, nonce, issuedAt, expiresAt)
+}
+
+const (
+	walletSignInStatement   = "Sign in to Malibu Network (wallet-only access grants affiliate tools and paid Base USDC inference; free daily tokens require GitHub OAuth)."
+	walletDeletionStatement = "Confirm that you own this wallet so your Malibu account can be permanently deleted. Deletion cannot be undone."
+)
+
+func formatWalletMessage(statement, chain, address, domain, uri, nonce string, issuedAt, expiresAt time.Time) (string, error) {
 	canonicalChain, err := NormalizeWalletAuthChain(chain)
 	if err != nil {
 		return "", err
@@ -280,7 +295,6 @@ func FormatWalletAuthMessage(chain, address, domain, uri, nonce string, issuedAt
 
 	issuedStr := issuedAt.UTC().Format(time.RFC3339)
 	expiresStr := expiresAt.UTC().Format(time.RFC3339)
-	statement := "Sign in to Malibu Network (wallet-only access grants affiliate tools and paid Base USDC inference; free daily tokens require GitHub OAuth)."
 
 	switch canonicalChain {
 	case WalletAuthChainEVM:

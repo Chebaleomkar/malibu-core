@@ -48,6 +48,10 @@ type fakeUnlimitedStripe struct {
 	checkoutKeys []string
 	// failRefunds makes that many refund calls fail with a 500 first.
 	failRefunds int
+	// refuseRefund answers refunds with a 400 of this code; refundForm is the
+	// last accepted one.
+	refuseRefund string
+	refundForm   url.Values
 	// failFinalize makes that many finalize calls fail with a 500 first;
 	// declinePay makes invoice pay calls fail as a card decline.
 	failFinalize int
@@ -343,6 +347,12 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		if f.refuseRefund != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			write(map[string]any{"error": map[string]any{"type": "invalid_request_error", "code": f.refuseRefund}})
+			return
+		}
+		f.refundForm = form
 		f.refunds = append(f.refunds, form.Get("payment_intent"))
 		f.refundKey = append(f.refundKey, r.Header.Get("Idempotency-Key"))
 		write(map[string]any{"id": "re_1"})

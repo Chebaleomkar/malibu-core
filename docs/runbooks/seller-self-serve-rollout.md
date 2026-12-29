@@ -257,3 +257,20 @@ as before. The Console revokes its key on Sign out with
   until a v0.4.12 colour starts again.
 - **Kill switch.** Sign out (the revoke route) keeps working while
   `seller_marketplace_off` is on; every other seller route answers `503`.
+
+## While the marketplace is switched off
+
+The gateway keeps `seller-market.db` and still removes deleted accounts from it
+(SPEC-006 §5.16 item 4). The copy on the standby is no longer updated, so it keeps
+the sellers it held when replication stopped, with their encrypted vendor keys.
+- With the release that lets owners delete their account, remove the copy on the
+  standby (`seller-market.db` and its side files): deletions on the primary do not
+  reach it. This cannot be undone, so the owner of the service approves it first.
+- If the file on the primary cannot be read, every deletion waits on
+  `seller_market` and the log says `retired seller database`. Restore the file, or
+  remove it as below; the deletions then finish by themselves.
+- Before the marketplace is switched on again, remove the stale standby copy, so
+  that a new one is made. The gateway also removes every deleted account at the
+  start.
+- If it stays off for good, remove `seller-market.db` and its side files on both
+  gateways, after the payouts owed to sellers are done. This cannot be undone.
