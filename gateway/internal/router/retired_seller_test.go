@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -8,9 +9,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
@@ -56,19 +60,33 @@ func TestDeletionCleansTheRetiredSellerDatabase(t *testing.T) {
 	begin := func(id string) {
 		t.Helper()
 		store := e.srv.store.(accountDeletionStore)
-		if err := errors.Join(store.BeginAccountDeletion(ctx, storage.AccountDeletionRequest{AccountID: id, WalletSeller: true, Note: "t", RequestID: "r", AuditEventID: "a_" + id, Now: fixedNow()}),
-			store.MarkAccountDeletionDone(ctx, id, fixedNow())); err != nil {
+		if err := store.BeginAccountDeletion(ctx, storage.AccountDeletionRequest{AccountID: id, WalletSeller: true, Note: "t", RequestID: "r", AuditEventID: "a_" + id, Now: fixedNow()}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	earlier, now, kept, later := seller(), seller(), seller(), seller()
+	finish := func(id string) {
+		t.Helper()
+		store := e.srv.store.(accountDeletionStore)
+		if err := errors.Join(store.EraseDeletedAccount(ctx, id, fixedNow()), store.MarkAccountDeletionDone(ctx, id, fixedNow())); err != nil {
+			t.Fatal(err)
+		}
+		if state, err := store.LookupAccountDeletion(ctx, id); err != nil || state.DoneAt.IsZero() {
+			t.Fatalf("not finished: %+v %v", state, err)
+		}
+	}
+	earlier, now, kept, later, refused := seller(), seller(), seller(), seller(), seller()
 	begin(earlier)
+	finish(earlier)
+	begin(refused)
+	if err := e.srv.store.(accountDeletionStore).DeferAccountDeletion(ctx, refused, deletionStepBillingBlocked, fixedNow()); err != nil {
+		t.Fatal(err)
+	}
 
 	e.srv.sellerMarket.Store(nil)
 	e.srv.cfg.SellerMarketplace = config.SellerMarketplaceConfig{DBPath: e.smPath}
 	e.srv.workAccountDeletions(ctx, e.srv.store.(accountDeletionStore))
-	if offers(earlier) != 0 || offers(now) != 1 {
-		t.Fatalf("after the first run: deleted %d, live %d", offers(earlier), offers(now))
+	if offers(earlier) != 0 || offers(now) != 1 || offers(refused) != 1 {
+		t.Fatalf("after the first run: deleted %d, live %d, refused by billing %d", offers(earlier), offers(now), offers(refused))
 	}
 
 	del := func() (int, map[string]any) {
@@ -88,8 +106,9 @@ func TestDeletionCleansTheRetiredSellerDatabase(t *testing.T) {
 	}
 
 	begin(later)
-	if err := e.srv.CloseDeletedSellers(ctx, e.sm); err != nil || offers(later) != 0 || offers(kept) != 1 {
-		t.Fatalf("before a new start: %v, left %d, other seller %d", err, offers(later), offers(kept))
+	finish(later)
+	if err := e.srv.CloseDeletedSellers(ctx, e.sm); err != nil || offers(later) != 0 || offers(kept) != 1 || offers(refused) != 1 {
+		t.Fatalf("before a new start: %v, left %d, other seller %d, refused by billing %d", err, offers(later), offers(kept), offers(refused))
 	}
 }
 
@@ -109,5 +128,61 @@ func TestRetiredSellerDatabaseIsNeverCreated(t *testing.T) {
 	on.SellerMarketplace.Enabled = true
 	if got := on.RetiredSellerDBPath(); got != "" {
 		t.Fatalf("while the marketplace is on: %q", got)
+	}
+}
+
+// Removed rows must leave the main file, not only the queries, and a broken file
+// must not stop an owner or staff from looking an account up.
+func TestRetiredSellerDatabaseFile(t *testing.T) {
+	e := newDeletionEnv(t)
+	ctx := context.Background()
+	path := e.cfg.RetiredSellerDBPath()
+	store, err := sellermarket.OpenStore(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	const wallet = "0x52908400098527886E0F7030069857D2E4169EE7"
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO seller_api_keys (id, seller_account_id, key_hash, key_prefix, wallet_address, label, status, created_at) VALUES ('k1', ?, 'h1', 'ml_seller_', ?, '', 'active', 'x')`, deletionTestAccount, wallet); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Contains(raw, []byte(wallet)) {
+		t.Fatalf("the wallet must be in the file first: %v", err)
+	}
+	if code, out := e.delete(t, deletionTestAccount); code != http.StatusOK || out["status"] != "deleted" {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+	if raw, err := os.ReadFile(path); err != nil || bytes.Contains(raw, []byte(wallet)) {
+		t.Fatalf("the wallet is still in the file: %v", err)
+	}
+
+	if err := os.WriteFile(path, []byte("not a database, but long enough to be read as a broken one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.addAccount(t, "acct_evm", auth.WalletAuthChainEVM, strings.ToLower(wallet), "")
+	e.key, _ = issueKey(t, e.store, e.cfg, "acct_evm")
+	if rec := doWalletJSON(t, e.h, http.MethodGet, "/v1/account/deletion", e.key, ""); rec.Code != http.StatusOK {
+		t.Fatalf("preview with a broken file: %d %s", rec.Code, rec.Body)
+	}
+	if found := e.lookup(t, "acct_evm"); len(found) != 1 {
+		t.Fatalf("lookup with a broken file: %v", found)
+	}
+	if code, out := e.delete(t, "acct_evm"); code != http.StatusOK || out["status"] != "in_progress" {
+		t.Fatalf("a deletion must wait for the clean-up: %d %v", code, out)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := e.delete(t, "acct_evm"); code != http.StatusOK || out["status"] != "deleted" {
+		t.Fatalf("after the file was removed: %d %v", code, out)
 	}
 }

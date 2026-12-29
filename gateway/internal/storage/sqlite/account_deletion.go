@@ -479,9 +479,12 @@ func (s *Store) MarkAccountDeletionDoneIfAttempt(ctx context.Context, accountID 
 	return n == 1, nil
 }
 
-// ListDeletedAccountIDs lists every account whose deletion has started.
-func (s *Store) ListDeletedAccountIDs(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT account_id FROM account_deletions ORDER BY account_id`)
+// ListClosedAccountIDs lists the deleted accounts whose billing side is closed.
+// One that billing refused or has not answered for keeps its seller side.
+func (s *Store) ListClosedAccountIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT account_id FROM account_deletions
+		WHERE erased_at != 0 OR last_error NOT IN ('', 'billing', 'billing_blocked') ORDER BY account_id`)
 	if err != nil {
 		return nil, err
 	}

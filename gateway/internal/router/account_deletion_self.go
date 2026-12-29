@@ -97,6 +97,11 @@ func (s *Server) selfDeletionPreview(ctx context.Context, accountID, reqID strin
 		}
 		if i.Provider == auth.WalletAuthChainEVM {
 			open, err := s.walletSellerOpen(ctx, sellermarket.SellerAccountIDForWallet(i.ProviderUserID))
+			if errors.Is(err, errRetiredSeller) {
+				// Only the notice is lost; a deletion still waits for the clean-up.
+				slog.Error("wallet-only seller account not looked up", "error", err)
+				err = nil
+			}
 			if err != nil {
 				return p, err
 			}

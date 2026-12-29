@@ -63,7 +63,7 @@ type accountDeletionStore interface {
 	MarkAccountDeletionDone(ctx context.Context, accountID string, now time.Time) error
 	MarkAccountDeletionDoneIfAttempt(ctx context.Context, accountID string, expectedAttempts int, now time.Time) (bool, error)
 	DueAccountDeletions(ctx context.Context, now time.Time, limit int) ([]string, error)
-	ListDeletedAccountIDs(ctx context.Context) ([]string, error)
+	ListClosedAccountIDs(ctx context.Context) ([]string, error)
 	DeferAccountDeletion(ctx context.Context, accountID, reason string, now time.Time) error
 }
 
@@ -567,12 +567,10 @@ func (s *Server) closeSeller(ctx context.Context, accountID string) error {
 		if s.cfg.SellerMarketplace.Enabled {
 			return errors.New("seller marketplace is not running")
 		}
-		retired, err := s.retiredSellerStore(ctx)
-		if retired == nil || err != nil {
+		return s.withRetiredSeller(ctx, func(store *sellermarket.Store) error {
+			_, err := store.CloseSellerAccount(ctx, accountID, s.now())
 			return err
-		}
-		_, err = retired.CloseSellerAccount(ctx, accountID, s.now())
-		return err
+		})
 	}
 	offers, err := sm.Store.CloseSellerAccount(ctx, accountID, s.now())
 	if err != nil {
@@ -593,11 +591,12 @@ func (s *Server) walletSellerKnown(ctx context.Context, accountID string) (bool,
 	if sm := s.sellerMarket.Load(); sm != nil {
 		return sm.Store.SellerAccountKnown(ctx, accountID)
 	}
-	retired, err := s.retiredSellerStore(ctx)
-	if retired == nil || err != nil {
-		return false, err
-	}
-	return retired.SellerAccountKnown(ctx, accountID)
+	var known bool
+	err := s.withRetiredSeller(ctx, func(store *sellermarket.Store) (err error) {
+		known, err = store.SellerAccountKnown(ctx, accountID)
+		return err
+	})
+	return known, err
 }
 
 // appendWalletSellers adds the wallet-only seller accounts of the query and of
@@ -630,6 +629,11 @@ func (s *Server) appendWalletSellers(ctx context.Context, store accountDeletionS
 			return nil, err
 		}
 		known, err := s.walletSellerKnown(ctx, id)
+		if errors.Is(err, errRetiredSeller) {
+			// A broken leftover must not hide the other accounts.
+			slog.Error("wallet-only seller account not looked up", "error", err)
+			err = nil
+		}
 		if err != nil {
 			return nil, err
 		}

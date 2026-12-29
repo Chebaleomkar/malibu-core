@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/router"
 	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 )
 
@@ -44,10 +46,12 @@ func setSellerVaultEnv(t *testing.T) {
 	t.Setenv(sellermarket.EnvVaultFingerprintKEK, base64.StdEncoding.EncodeToString([]byte(strings.Repeat("f", 32))))
 }
 
+func noDeletedSellers(context.Context, *router.SellerMarket) error { return nil }
+
 func TestOpenSellerMarketStartsWhenChecksPass(t *testing.T) {
 	setSellerVaultEnv(t)
 	cfg := sellerMarketTestConfig(t, http.StatusOK)
-	sm, stop, err := openSellerMarket(context.Background(), cfg, http.DefaultClient)
+	sm, stop, err := openSellerMarket(context.Background(), cfg, http.DefaultClient, noDeletedSellers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,14 +68,22 @@ func TestOpenSellerMarketFailsClosed(t *testing.T) {
 	t.Run("coordinator ledger down", func(t *testing.T) {
 		setSellerVaultEnv(t)
 		cfg := sellerMarketTestConfig(t, http.StatusNotFound)
-		if _, _, err := openSellerMarket(context.Background(), cfg, http.DefaultClient); err == nil || !strings.Contains(err.Error(), "seller ledger") {
+		if _, _, err := openSellerMarket(context.Background(), cfg, http.DefaultClient, noDeletedSellers); err == nil || !strings.Contains(err.Error(), "seller ledger") {
+			t.Fatalf("err=%v", err)
+		}
+	})
+	t.Run("deleted accounts left", func(t *testing.T) {
+		setSellerVaultEnv(t)
+		cfg := sellerMarketTestConfig(t, http.StatusOK)
+		left := func(context.Context, *router.SellerMarket) error { return errors.New("still there") }
+		if _, _, err := openSellerMarket(context.Background(), cfg, http.DefaultClient, left); err == nil || !strings.Contains(err.Error(), "still there") {
 			t.Fatalf("err=%v", err)
 		}
 	})
 	t.Run("no vault key", func(t *testing.T) {
 		t.Setenv(sellermarket.EnvVaultKEK, "")
 		cfg := sellerMarketTestConfig(t, http.StatusOK)
-		if _, _, err := openSellerMarket(context.Background(), cfg, http.DefaultClient); err == nil || !strings.Contains(err.Error(), "vault") {
+		if _, _, err := openSellerMarket(context.Background(), cfg, http.DefaultClient, noDeletedSellers); err == nil || !strings.Contains(err.Error(), "vault") {
 			t.Fatalf("err=%v", err)
 		}
 	})
@@ -79,7 +91,7 @@ func TestOpenSellerMarketFailsClosed(t *testing.T) {
 		setSellerVaultEnv(t)
 		cfg := sellerMarketTestConfig(t, http.StatusOK)
 		cfg.Coordinator.ServiceToken = ""
-		if _, _, err := openSellerMarket(context.Background(), cfg, http.DefaultClient); err == nil {
+		if _, _, err := openSellerMarket(context.Background(), cfg, http.DefaultClient, noDeletedSellers); err == nil {
 			t.Fatal("a missing service token must keep the marketplace off")
 		}
 	})
