@@ -2192,52 +2192,11 @@ SELECT EXISTS(SELECT 1 FROM plan_idempotency_keys WHERE account_id = ? AND idemp
 				return ErrPlanIdempotencyConflict
 			}
 		}
-		if !cfg.SalesEnabled {
-			return ErrUnlimitedSalesClosed
-		}
-		var liveStripe int
-		if err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions WHERE account_id = ?1 AND status IN (`+unlimitedLiveStatusSQL+`))
-    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1 AND tier = 'unlimited' AND funding = ?2 AND period_end_ms > ?3 AND `+unrevokedFeeSQL+`)`,
-			accountID, UnlimitedFundingStripe, nowMs).Scan(&liveStripe); err != nil {
-			return fmt.Errorf("unlimited plan: stripe subscription lookup: %w", err)
-		}
-		if liveStripe == 1 {
-			return ErrUnlimitedStripeSubscriptionActive
-		}
-		_, _, paidThroughMs, err := currentUnlimitedPeriodTx(ctx, conn, accountID, nowMs)
+		next, err := nextUnlimitedBalancePeriodTx(ctx, conn, cfg, accountID, agents, nowMs)
 		if err != nil {
 			return err
 		}
-		eventType := "subscribe"
-		startMs := nowMs
-		if paidThroughMs > nowMs {
-			if paidThroughMs-nowMs > PlanRenewalWindow.Milliseconds() {
-				return ErrUnlimitedNotRenewableYet
-			}
-			eventType = "renew"
-			startMs = paidThroughMs
-			if agents == 0 {
-				if err := conn.QueryRowContext(ctx, `
-SELECT agents FROM plan_fee_charges
- WHERE account_id = ? AND tier = 'unlimited' AND `+unrevokedFeeSQL+`
- ORDER BY period_end_ms DESC, id DESC LIMIT 1`, accountID).Scan(&agents); err != nil && !errors.Is(err, sql.ErrNoRows) {
-					return fmt.Errorf("unlimited plan: renewal agents lookup: %w", err)
-				}
-			}
-		} else {
-			n, err := countUnlimitedSubscribersTx(ctx, conn, nowMs)
-			if err != nil {
-				return err
-			}
-			if n >= cfg.MaxActiveSubscribers {
-				return ErrUnlimitedSoldOut
-			}
-		}
-		endMs := startMs + PlanDuration.Milliseconds()
-		if agents < 1 || agents > UnlimitedMaxAgents {
-			agents = 1
-		}
+		eventType, startMs, endMs, agents := next.eventType, next.startMs, next.endMs, next.agents
 		price := UnlimitedPriceFor(agents)
 
 		bal, _, eligible, err := eligiblePlanBalanceTx(ctx, conn, accountID)
@@ -2281,6 +2240,78 @@ VALUES (?, 'unlimited', ?, ?, ?, ?, ?, ?, ?, ?)`,
 		return UnlimitedStatus{}, err
 	}
 	return out, nil
+}
+
+// unlimitedBalancePeriod is the period a purchase from balance would add.
+type unlimitedBalancePeriod struct {
+	eventType      string
+	startMs, endMs int64
+	agents         int
+}
+
+// nextUnlimitedBalancePeriodTx applies every rule of a purchase from balance
+// except the balance itself, and returns the period it would buy.
+func nextUnlimitedBalancePeriodTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedPlanConfig, accountID string, agents int, nowMs int64) (unlimitedBalancePeriod, error) {
+	if !cfg.SalesEnabled {
+		return unlimitedBalancePeriod{}, ErrUnlimitedSalesClosed
+	}
+	var liveStripe int
+	if err := q.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions WHERE account_id = ?1 AND status IN (`+unlimitedLiveStatusSQL+`))
+    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1 AND tier = 'unlimited' AND funding = ?2 AND period_end_ms > ?3 AND `+unrevokedFeeSQL+`)`,
+		accountID, UnlimitedFundingStripe, nowMs).Scan(&liveStripe); err != nil {
+		return unlimitedBalancePeriod{}, fmt.Errorf("unlimited plan: stripe subscription lookup: %w", err)
+	}
+	if liveStripe == 1 {
+		return unlimitedBalancePeriod{}, ErrUnlimitedStripeSubscriptionActive
+	}
+	_, _, paidThroughMs, err := currentUnlimitedPeriodTx(ctx, q, accountID, nowMs)
+	if err != nil {
+		return unlimitedBalancePeriod{}, err
+	}
+	next := unlimitedBalancePeriod{eventType: "subscribe", startMs: nowMs, agents: agents}
+	if paidThroughMs > nowMs {
+		if paidThroughMs-nowMs > PlanRenewalWindow.Milliseconds() {
+			return unlimitedBalancePeriod{}, ErrUnlimitedNotRenewableYet
+		}
+		next.eventType, next.startMs = "renew", paidThroughMs
+		if agents == 0 {
+			if err := q.QueryRowContext(ctx, `
+SELECT agents FROM plan_fee_charges
+ WHERE account_id = ? AND tier = 'unlimited' AND `+unrevokedFeeSQL+`
+ ORDER BY period_end_ms DESC, id DESC LIMIT 1`, accountID).Scan(&next.agents); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return unlimitedBalancePeriod{}, fmt.Errorf("unlimited plan: renewal agents lookup: %w", err)
+			}
+		}
+	} else {
+		n, err := countUnlimitedSubscribersTx(ctx, q, nowMs)
+		if err != nil {
+			return unlimitedBalancePeriod{}, err
+		}
+		if n >= cfg.MaxActiveSubscribers {
+			return unlimitedBalancePeriod{}, ErrUnlimitedSoldOut
+		}
+	}
+	next.endMs = next.startMs + PlanDuration.Milliseconds()
+	if next.agents < 1 || next.agents > UnlimitedMaxAgents {
+		next.agents = 1
+	}
+	return next, nil
+}
+
+// QuoteUnlimitedPeriod returns the agent count and price of the period that
+// SubscribeUnlimitedAgents would sell now, or the error it would refuse with
+// for any reason other than the balance. It changes nothing.
+func (s *Store) QuoteUnlimitedPeriod(ctx context.Context, accountID string, agents int, now time.Time) (int, int64, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" || agents < 0 || agents > UnlimitedMaxAgents {
+		return 0, 0, ErrPlanInvalidInput
+	}
+	next, err := nextUnlimitedBalancePeriodTx(ctx, s.db, s.unlimitedPlanConfig(), accountID, agents, now.UTC().UnixMilli())
+	if err != nil {
+		return 0, 0, err
+	}
+	return next.agents, UnlimitedPriceFor(next.agents), nil
 }
 
 // RevokeUnlimitedInput asks to end an account's Unlimited Plan early.

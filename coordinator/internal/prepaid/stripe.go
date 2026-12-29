@@ -428,6 +428,11 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		AmountUSD         float64 `json:"amount_usd"`
 		SavePaymentMethod bool    `json:"save_payment_method"`
 		PromoCode         string  `json:"promo_code,omitempty"`
+		// Plan "unlimited" sells one 30-day period, paid once by wallet. The
+		// server sets the price, so amount_usd stays out.
+		Plan   string `json:"plan,omitempty"`
+		Seats  int    `json:"seats,omitempty"`
+		Wallet string `json:"wallet,omitempty"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -448,6 +453,19 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 	if idemKey != "" {
 		sum := sha256.Sum256([]byte(accountID + "\x00" + idemKey))
 		scopedIdemKey = "payg_checkout:" + hex.EncodeToString(sum[:16])
+	}
+	planPeriod := req.Plan != ""
+	if planPeriod && (req.Plan != billing.UnlimitedTier || unlimitedPeriodWallets[req.Wallet] == nil || req.AmountUSD != 0 || req.SavePaymentMethod || strings.TrimSpace(req.PromoCode) != "") ||
+		!planPeriod && (req.Seats != 0 || req.Wallet != "") {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "A plan payment takes only {\"plan\": \"unlimited\", \"wallet\": \"alipay\" or \"wechat_pay\", \"seats\"?: number}")
+		return
+	}
+	if planPeriod {
+		seats, price, ok := s.quoteUnlimitedPeriod(r.Context(), w, accountID, req.Seats)
+		if !ok {
+			return
+		}
+		req.Seats, req.AmountUSD = seats, float64(price)/1_000_000
 	}
 	cents, credits, validAmt := parseWholeCentUSDToCredits(req.AmountUSD)
 	if !validAmt || credits < s.stripeMinTopUpCredits || credits > s.stripeMaxTopUpCredits {
@@ -495,9 +513,12 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not initialize card checkout")
 		return
 	}
-	if err := ss.CardPaymentsNotPaused(r.Context(), accountID, s.now().UTC()); err != nil {
-		s.writeCheckoutRefusal(w, accountID, err)
-		return
+	// The pause follows failed cards; a wallet payment uses none.
+	if !planPeriod {
+		if err := ss.CardPaymentsNotPaused(r.Context(), accountID, s.now().UTC()); err != nil {
+			s.writeCheckoutRefusal(w, accountID, err)
+			return
+		}
 	}
 	// Outside the request's own lifetime: a buyer who leaves must not turn a
 	// session Stripe creates into one nobody recorded.
@@ -510,6 +531,9 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 	}
 	// The key also names the card option and the promo code.
 	options := fmt.Sprintf("save=%t promo=%s", req.SavePaymentMethod, validatedPromo.Code)
+	if planPeriod {
+		options += fmt.Sprintf(" plan=%s seats=%d wallet=%s", req.Plan, req.Seats, req.Wallet)
+	}
 	reservation, err := s.reserveCheckout(stripeCtx, ss, reservationID, accountID, options, credits)
 	if err != nil {
 		s.writeCheckoutRefusal(w, accountID, err)
@@ -561,6 +585,11 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		SuccessURL:        successURL,
 		CancelURL:         cancelURL,
 	}
+	if planPeriod {
+		stripeReq.UnlimitedSeats, stripeReq.Wallet = req.Seats, req.Wallet
+		stripeReq.SuccessURL = unlimitedPeriodReturnURL(successURL, "success")
+		stripeReq.CancelURL = unlimitedPeriodReturnURL(cancelURL, "cancel")
+	}
 	sess, err := s.startCheckout(stripeCtx, ss, stripeReq, reservation, scopedIdemKey != "")
 	if errors.Is(err, errCheckoutEnded) {
 		// The session or the request of the earlier attempt under this key is
@@ -585,7 +614,7 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "Could not create Stripe checkout session")
 		return
 	}
-	if err := s.recheckNewCheckout(stripeCtx, ss, accountID, sess.ID); err != nil {
+	if err := s.recheckNewCheckout(stripeCtx, ss, accountID, sess.ID, !planPeriod); err != nil {
 		s.writeCheckoutRefusal(w, accountID, err)
 		return
 	}
@@ -595,6 +624,9 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		"amount_usd":          formatUSDC(credits),
 		"credits":             credits,
 		"save_payment_method": req.SavePaymentMethod,
+	}
+	if planPeriod {
+		out["plan"], out["seats"] = req.Plan, req.Seats
 	}
 	if validatedPromo.Code != "" {
 		out["promo_code"] = validatedPromo.Code
@@ -904,6 +936,11 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			s.cfg.Logger.Info().Str("event_id", event.ID).Str("account_id", accountID).Str("payment_intent_id", obj.PaymentIntent).Int64("credits", credits).Int64("net_paid", res.NetPaidCredits).Msg("stripe checkout deposit credited")
 			s.noteDisputedCard(r.Context(), ss, accountID, obj.PaymentIntent)
 		}
+		if err := s.activatePaidUnlimitedPeriod(r.Context(), obj.Metadata, accountID, obj.PaymentIntent, credits); err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Str("account_id", accountID).Msg("unlimited period activation failed; requesting retry")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not activate the plan; retry shortly")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "credited": !res.AlreadyProcessed && !res.AlreadyCredited})
 
 	case "payment_intent.succeeded":
@@ -982,6 +1019,11 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		if !res.AlreadyProcessed && !res.AlreadyCredited {
 			s.cfg.Logger.Info().Str("event_id", event.ID).Str("account_id", accountID).Str("payment_intent_id", obj.ID).Str("source", source).Int64("credits", credits).Msg("stripe payment_intent credited")
+		}
+		if err := s.activatePaidUnlimitedPeriod(r.Context(), obj.Metadata, accountID, obj.ID, credits); err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Str("account_id", accountID).Msg("unlimited period activation failed; requesting retry")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not activate the plan; retry shortly")
+			return
 		}
 		// The checkout event may have credited the payment before its card was
 		// known.
