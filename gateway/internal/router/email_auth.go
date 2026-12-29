@@ -39,6 +39,7 @@ type emailAuthStore interface {
 	StoreEmailAuthCode(ctx context.Context, code storage.EmailAuthCode, windowStart time.Time, caps []storage.IssuanceCap) error
 	ConsumePriorEmailAuthCodes(ctx context.Context, canonicalEmail, keepCodeID string, now time.Time) error
 	DiscardEmailAuthCode(ctx context.Context, codeID string) error
+	ReleaseIssuance(ctx context.Context, surface, key string, at time.Time) error
 	VerifyAndConsumeEmailAuthCode(ctx context.Context, req sqlite.EmailOTPVerifyRequest) (sqlite.VerifiedAccountResult, error)
 }
 
@@ -118,6 +119,16 @@ func emailOTPMessage(to, code string) notifications.Message {
 	}
 }
 
+// emailCodeStartCaps are the hourly limits on mailing any code.
+func (s *Server) emailCodeStartCaps(ip, canonical string) []storage.IssuanceCap {
+	return []storage.IssuanceCap{
+		{Surface: storage.SignupSurfaceEmailOTPStartGlobal, Key: "all", Limit: emailOTPStartGlobalPerHr},
+		{Surface: storage.SignupSurfaceEmailOTPStartIP, Key: signupIPKey(ip), Limit: emailOTPStartPerIPPerHr},
+		{Surface: storage.SignupSurfaceEmailOTPStartSubnet, Key: signupSubnetKey(ip), Limit: emailOTPStartPerSubPerHr},
+		{Surface: storage.SignupSurfaceEmailOTPStartEmail, Key: s.signupEmailKey(canonical), Limit: emailOTPStartPerEmailPerHr},
+	}
+}
+
 func (s *Server) handleEmailAuthStart(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w.Header())
 	if r.Method != http.MethodPost {
@@ -171,12 +182,6 @@ func (s *Server) handleEmailAuthStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "server_error", "email_code_store_failed", "Could not create sign-in code")
 		return
 	}
-	caps := []storage.IssuanceCap{
-		{Surface: storage.SignupSurfaceEmailOTPStartGlobal, Key: "all", Limit: emailOTPStartGlobalPerHr},
-		{Surface: storage.SignupSurfaceEmailOTPStartIP, Key: signupIPKey(ip), Limit: emailOTPStartPerIPPerHr},
-		{Surface: storage.SignupSurfaceEmailOTPStartSubnet, Key: signupSubnetKey(ip), Limit: emailOTPStartPerSubPerHr},
-		{Surface: storage.SignupSurfaceEmailOTPStartEmail, Key: s.signupEmailKey(canonical), Limit: emailOTPStartPerEmailPerHr},
-	}
 	err = store.StoreEmailAuthCode(ctx, storage.EmailAuthCode{
 		CodeID:         codeID,
 		CanonicalEmail: canonical,
@@ -186,7 +191,7 @@ func (s *Server) handleEmailAuthStart(w http.ResponseWriter, r *http.Request) {
 		MaxAttempts:    emailAuthMaxAttempts,
 		CreatedAt:      now,
 		ExpiresAt:      now.Add(emailAuthCodeTTL),
-	}, now.Add(-time.Hour), caps)
+	}, now.Add(-time.Hour), s.emailCodeStartCaps(ip, canonical))
 	if err != nil {
 		if errors.Is(err, storage.ErrRateLimit) {
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "email_auth_rate_limited", "Too many sign-in codes requested. Try again later.")
@@ -330,6 +335,10 @@ func (s *Server) handleEmailAuthVerify(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeError(w, http.StatusInternalServerError, "server_error", "account_create_failed", "Could not finish email sign-in")
 		}
+		return
+	}
+	if _, err := s.applySignInHold(ctx, res.Account.AccountID, emailProviderName, canonical, email); err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "account_create_failed", "Could not finish email sign-in")
 		return
 	}
 	_ = s.store.InsertAuditEvent(ctx, storage.AuditEvent{

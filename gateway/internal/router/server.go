@@ -229,6 +229,7 @@ type Server struct {
 	policyStateMu     sync.Mutex // guards policyState in-memory telemetry only (never held across I/O)
 	policyState       runtimePolicyPollState
 	sellerMarket      atomic.Pointer[SellerMarket] // SPEC-056 /v1/seller/* API; nil = off
+	retiredSeller     retiredSeller
 	// unlimitedSlots, unlimitedPacedLog, and unlimitedEntitled serve the
 	// Unlimited Plan (unlimited_plan.go).
 	unlimitedSlots      unlimitedSlots
@@ -759,6 +760,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/demand-latency", s.handleDemandLatency)
 	mux.HandleFunc("/admin/kill-switch", s.handleKillSwitch)
 	mux.HandleFunc("/admin/buyer-hold", s.handleBuyerHold)
+	mux.Handle(accountDeletionPath, s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleAccountDeletion)))
+	mux.Handle(accountDeletionWalletChallengePath, s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeletionWalletChallenge)))
+	mux.Handle(accountDeletionWalletVerifyPath, s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeletionWalletVerify)))
+	mux.Handle(accountDeletionEmailStartPath, s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeletionEmailStart)))
+	mux.Handle(accountDeletionEmailVerifyPath, s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeletionEmailVerify)))
 	mux.HandleFunc(adminAccountDeletionPath, s.handleAdminAccountDeletion)
 	mux.HandleFunc(adminAccountDeletionLookupPath, s.handleAdminAccountDeletionLookup)
 	mux.HandleFunc("/admin/replication/status", s.handleAdminReplicationStatus)
@@ -3568,7 +3574,7 @@ var gatewayRetryableByCode = map[string]bool{
 	"support_token_failed":       true,
 	"support_unavailable":        true,
 	// SPEC-006 §5.16: nothing was deleted; the same request can be repeated.
-	"account_deletion_unavailable": true,
+	"account_deletion_unavailable": true, "account_deletion_unknown": true,
 	// Transient client upload timeout (HTTP 408): safe to retry on a fresh
 	// connection before any provider work or billing occurred. Distinct from
 	// request_timeout (permanent stream-ceiling cutoff).
@@ -3676,6 +3682,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"account_link_ambiguous": true,
 	"promo_signin_required":  true,
 	// SPEC-006 §5.16 account deletion refusals.
+	"account_deleted": true, "account_deletion_changed": true, "account_deletion_needs_support": true, "deletion_sign_in_required": true, "deletion_wallet_mismatch": true, "promo_sign_in_held": true,
 	"deletion_not_confirmed": true, "account_deletion_blocked": true, "invalid_account_deletion": true, "deletion_account_not_found": true, "seller_account_deleted": true,
 	"invalid_request_body": true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
 	"ehbp_disabled": true, "invalid_ehbp_encapsulated_key": true, "invalid_ehbp_family": true,

@@ -1406,7 +1406,7 @@ func (s *Service) healDuplicateSubscriptionInvoice(ctx context.Context, us Unlim
 		if pi == "" {
 			return done
 		}
-		if err := s.stripeClient.RefundPaymentIntent(ctx, pi, "unlim-refund:"+invID); err != nil {
+		if err := s.stripeClient.RefundPaymentIntent(ctx, pi, stripeUnlimitedProduct, refundReasonNoEntitlement, "unlim-refund:"+invID); err != nil {
 			var apiErr *stripeAPIError
 			if !errors.As(err, &apiErr) || apiErr.Code != "charge_already_refunded" {
 				s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", invID).Msg("unlimited webhook: duplicate invoice refund retry failed")
@@ -1535,7 +1535,7 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 			return unlimitedFail(err)
 		}
 		if grant.Found && !grant.Granted && grant.PaymentIntentID != "" {
-			if err := s.stripeClient.RefundPaymentIntent(ctx, grant.PaymentIntentID, "unlim-refund:"+inv.ID); err != nil {
+			if err := s.stripeClient.RefundPaymentIntent(ctx, grant.PaymentIntentID, stripeUnlimitedProduct, refundReasonNoEntitlement, "unlim-refund:"+inv.ID); err != nil {
 				var apiErr *stripeAPIError
 				if !errors.As(err, &apiErr) || apiErr.Code != "charge_already_refunded" {
 					s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", inv.ID).Msg("unlimited webhook: refund of non-granting invoice failed")
@@ -1597,7 +1597,7 @@ func (s *Service) rejectUnlimitedInvoice(ctx context.Context, us UnlimitedCardSt
 		return unlimitedEventResult{handled: true}
 	}
 	if refund && in.PaymentIntentID != "" && in.AmountCents > 0 {
-		if err := s.stripeClient.RefundPaymentIntent(ctx, in.PaymentIntentID, "unlim-refund:"+in.InvoiceID); err != nil {
+		if err := s.stripeClient.RefundPaymentIntent(ctx, in.PaymentIntentID, stripeUnlimitedProduct, refundReasonNoEntitlement, "unlim-refund:"+in.InvoiceID); err != nil {
 			var apiErr *stripeAPIError
 			if !errors.As(err, &apiErr) || apiErr.Code != "charge_already_refunded" {
 				return unlimitedFail(err)

@@ -573,7 +573,7 @@ func main() {
 	// startup checks pass; a failed check leaves it off (fail closed) and
 	// the rest of the gateway serves.
 	if cfg.SellerMarketplace.Enabled {
-		sm, stopSeller, err := openSellerMarket(bgCtx, cfg, coordinatorClient)
+		sm, stopSeller, err := openSellerMarket(bgCtx, cfg, coordinatorClient, gatewayRouter.CloseDeletedSellers)
 		if err != nil {
 			slog.Error("CRITICAL seller marketplace startup check failed; seller API and routing stay off", "error", err)
 			if repl.Role == rolePrimary {

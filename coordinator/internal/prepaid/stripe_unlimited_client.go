@@ -485,13 +485,17 @@ func (c *stripeAPIClient) UpdateSubscriptionSeats(ctx context.Context, id, itemI
 	return s, err
 }
 
-// RefundPaymentIntent refunds a payment in full; idempotencyKey makes a
-// redelivered webhook issue the same refund.
-func (c *stripeAPIClient) RefundPaymentIntent(ctx context.Context, pi, idempotencyKey string) error {
+// refundReasonNoEntitlement: the invoice granted no plan period.
+const refundReasonNoEntitlement = "no_entitlement"
+
+// RefundPaymentIntent refunds a payment in full; product and reason label the
+// refund at Stripe, and idempotencyKey makes a redelivered webhook issue the
+// same refund.
+func (c *stripeAPIClient) RefundPaymentIntent(ctx context.Context, pi, product, reason, idempotencyKey string) error {
 	form := url.Values{}
 	form.Set("payment_intent", pi)
-	form.Set("metadata[malibu_product]", stripeUnlimitedProduct)
-	form.Set("metadata[reason]", "no_entitlement")
+	form.Set("metadata[malibu_product]", product)
+	form.Set("metadata[reason]", reason)
 	_, err := c.doUnlimited(ctx, http.MethodPost, "/v1/refunds", form, idempotencyKey, nil)
 	return err
 }

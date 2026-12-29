@@ -436,6 +436,15 @@ func (s *Store) CreditStripeDeposit(ctx context.Context, in StripeDepositInput, 
 
 	var res StripeDepositResult
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		// A closure that committed while this waited is the earlier of the two:
+		// LateStripePayments compares the times.
+		if closedAt, closed, err := accountClosedAtQ(ctx, conn, in.AccountID); err != nil {
+			return err
+		} else if closed && now.Before(closedAt) {
+			now = closedAt
+			stamp = now.UTC().Format(time.RFC3339Nano)
+		}
+
 		// 1. Verify customer-to-account binding before recording event so a spoofed
 		// or mismatched payload fails closed.
 		var boundCustomerID string
@@ -674,6 +683,56 @@ UPDATE prepaid_stripe_auto_recharge
 		return nil
 	})
 	return res, err
+}
+
+// LateStripePayment is a payment credited after its account was closed.
+type LateStripePayment struct {
+	PaymentIntentID string
+	CreditedAt      time.Time
+	// DebtCredits is the part that settled an amount the account owed.
+	DebtCredits int64
+}
+
+// LateStripePayments returns the payments of closed accounts that were credited
+// after the closure and are not given back yet, oldest first. paymentIntentID
+// limits it to one payment; "" means all. One credited before the closure is
+// never late: the owner saw it, and may have spent it. One that only settled a
+// debt has nothing to give back. One with an open or lost dispute has its own
+// review (§7.9); once the dispute is won, the payment is given back too.
+func (s *Store) LateStripePayments(ctx context.Context, paymentIntentID string) ([]LateStripePayment, error) {
+	where, args := "", []any{}
+	if paymentIntentID != "" {
+		where, args = " AND p.payment_intent_id = ?", []any{paymentIntentID}
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT p.payment_intent_id, p.created_at_utc, x.closed_at_utc, p.clawback_offset_credits
+  FROM account_closures x JOIN prepaid_stripe_payments p ON p.account_id = x.account_id
+ WHERE p.refunded_credits < p.credited_credits - p.clawback_offset_credits
+   AND NOT EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.account_id = p.account_id AND d.payment_intent_id = p.payment_intent_id AND d.status IN ('open', 'lost'))`+where+`
+ ORDER BY p.created_at_utc, p.payment_intent_id`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("prepaid stripe: late payments: %w", err)
+	}
+	defer rows.Close()
+	var out []LateStripePayment
+	for rows.Next() {
+		var p LateStripePayment
+		var credited, closed string
+		if err := rows.Scan(&p.PaymentIntentID, &credited, &closed, &p.DebtCredits); err != nil {
+			return nil, fmt.Errorf("prepaid stripe: late payments: %w", err)
+		}
+		if p.CreditedAt, err = time.Parse(time.RFC3339Nano, credited); err != nil {
+			return nil, fmt.Errorf("prepaid stripe: late payment time: %w", err)
+		}
+		closedAt, err := time.Parse(time.RFC3339Nano, closed)
+		if err != nil {
+			return nil, fmt.Errorf("prepaid stripe: late payment time: %w", err)
+		}
+		if !p.CreditedAt.Before(closedAt) {
+			out = append(out, p)
+		}
+	}
+	return out, rows.Err()
 }
 
 func saveStripePaymentMethodTx(ctx context.Context, conn *sql.Conn, accountID, pmID, brand, last4, stamp string) error {
@@ -1056,6 +1115,16 @@ SELECT COALESCE(clawback_owed_credits, 0) FROM prepaid_stripe_customers WHERE ac
 			restore -= offsetFromRestore
 			settledOwed -= offsetFromRestore
 			totalOwedReduction := releaseShortfall + offsetFromRestore
+			if offsetFromRestore > 0 {
+				// This part of the payment settled a debt, as it can at credit time.
+				if _, err := conn.ExecContext(ctx, `
+UPDATE prepaid_stripe_payments
+   SET clawback_offset_credits = MIN(clawback_offset_credits + ?, credited_credits),
+       updated_at_utc = ?
+ WHERE payment_intent_id = ?`, offsetFromRestore, stamp, paymentIntentID); err != nil {
+					return fmt.Errorf("prepaid stripe: record debt settled on dispute win: %w", err)
+				}
+			}
 			var deductFromBalance int64
 			if restore == 0 && settledOwed > 0 {
 				bal, err := prepaidBalance(ctx, conn, accountID)

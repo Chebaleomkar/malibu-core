@@ -8,6 +8,14 @@ import (
 // ErrAccountDeletionStarted reports an account whose deletion has begun.
 var ErrAccountDeletionStarted = errors.New("account_deletion_started")
 
+// ErrDeletionTicketInvalid covers an unknown, foreign, expired or spent
+// account-deletion ticket.
+var ErrDeletionTicketInvalid = errors.New("account_deletion_ticket_invalid")
+
+// SignInHoldPeriod is how long the sign-in of a deleted account gets no new
+// free quota, promo credit or referral credit (SPEC-006 §5.16).
+const SignInHoldPeriod = 30 * 24 * time.Hour
+
 // AccountDeletionRequest starts a permanent account deletion.
 type AccountDeletionRequest struct {
 	AccountID string
@@ -18,6 +26,11 @@ type AccountDeletionRequest struct {
 	// WalletSeller marks an account that exists only as a wallet-derived
 	// seller (SPEC-056), without an accounts row.
 	WalletSeller bool
+	// TicketHash is the owner's fresh sign-in proof, spent with the deletion.
+	// It is empty when an operator deletes the account.
+	TicketHash string
+	// SignInHashes are the keyed hashes of the account's sign-ins to hold.
+	SignInHashes []string
 	RequestID    string
 	AuditEventID string
 	Now          time.Time

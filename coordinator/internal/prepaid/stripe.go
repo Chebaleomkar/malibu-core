@@ -939,6 +939,10 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			s.noteDisputedCard(r.Context(), ss, accountID, obj.PaymentIntent)
 		}
 		s.logUnlimitedPeriodResult(accountID, obj.PaymentIntent, seats, res)
+		if err := s.refundLatePayment(r.Context(), obj.PaymentIntent); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not refund a payment to a closed account")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "credited": !res.AlreadyProcessed && !res.AlreadyCredited})
 
 	case "payment_intent.succeeded":
@@ -1022,6 +1026,10 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			s.cfg.Logger.Info().Str("event_id", event.ID).Str("account_id", accountID).Str("payment_intent_id", obj.ID).Str("source", source).Int64("credits", credits).Msg("stripe payment_intent credited")
 		}
 		s.logUnlimitedPeriodResult(accountID, obj.ID, seats, res)
+		if err := s.refundLatePayment(r.Context(), obj.ID); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not refund a payment to a closed account")
+			return
+		}
 		// The checkout event may have credited the payment before its card was
 		// known.
 		if !res.AlreadyProcessed && (!res.AlreadyCredited || fingerprint != "") {
@@ -1048,6 +1056,22 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": !recorded})
+
+	case "refund.failed":
+		// The bank returned a refund that Stripe had accepted: the customer still
+		// waits for the money, and only an operator can send it another way.
+		var obj struct {
+			ID            string `json:"id"`
+			PaymentIntent string `json:"payment_intent"`
+			FailureReason string `json:"failure_reason"`
+		}
+		if err := json.Unmarshal(event.Data.Object, &obj); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Malformed refund object")
+			return
+		}
+		s.cfg.Logger.Warn().Str("event", "stripe_refund_failed").Str("severity", "WARN").Str("refund_id", obj.ID).
+			Str("payment_intent_id", obj.PaymentIntent).Str("reason", obj.FailureReason).Str("ts_utc", now.Format(time.RFC3339Nano)).Send()
+		writeJSON(w, http.StatusOK, map[string]any{"received": true})
 
 	case "charge.refunded":
 		var obj struct {

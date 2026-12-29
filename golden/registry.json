@@ -55,7 +55,13 @@
         "POST /v1/auth/device/approve",
         "POST /v1/auth/device/poll",
         "POST /admin/accounts/deletion/lookup",
-        "POST /admin/accounts/deletion"
+        "POST /admin/accounts/deletion",
+        "GET /v1/account/deletion",
+        "POST /v1/account/deletion",
+        "POST /v1/account/deletion/wallet/challenge",
+        "POST /v1/account/deletion/wallet/verify",
+        "POST /v1/account/deletion/email/start",
+        "POST /v1/account/deletion/email/verify"
       ],
       "state_mutated": [
         "gateway.sqlite:oauth_states",
@@ -68,7 +74,10 @@
         "gateway.sqlite:wallet_session_challenges",
         "gateway.sqlite:wallet_sessions",
         "gateway.sqlite:device_authorizations",
-        "gateway.sqlite:account_deletions"
+        "gateway.sqlite:account_deletions",
+        "gateway.sqlite:account_deletion_tickets",
+        "gateway.sqlite:deleted_sign_in_holds",
+        "gateway.sqlite:sign_in_hold_accounts"
       ],
       "owner_files": [
         "gateway/internal/auth/demo.go",
@@ -91,8 +100,10 @@
         "gateway/internal/storage/sqlite/device_auth.go",
         "gateway/internal/router/request_body.go",
         "gateway/internal/router/account_deletion.go",
+        "gateway/internal/router/account_deletion_self.go",
         "gateway/internal/storage/account_deletion.go",
         "gateway/internal/storage/sqlite/account_deletion.go",
+        "gateway/internal/storage/sqlite/account_deletion_self.go",
         "gateway/internal/router/gated_keys.go",
         "gateway/internal/gatedkey/gatedkey.go"
       ],
@@ -124,7 +135,8 @@
         "gateway/internal/auth/wallet_login_test.go",
         "gateway/internal/router/wallet_auth_test.go",
         "gateway/internal/router/instant_signup_test.go",
-        "gateway/internal/router/account_deletion_test.go"
+        "gateway/internal/router/account_deletion_test.go",
+        "gateway/internal/router/account_deletion_self_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     },

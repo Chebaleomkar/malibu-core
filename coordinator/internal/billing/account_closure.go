@@ -558,6 +558,23 @@ func closurePayeesTx(ctx context.Context, conn *sql.Conn, query, accountID strin
 	return out, rows.Err()
 }
 
+// accountClosedAtQ returns when the account was closed for good.
+func accountClosedAtQ(ctx context.Context, q allowanceDB, accountID string) (time.Time, bool, error) {
+	var raw string
+	err := q.QueryRowContext(ctx, `SELECT closed_at_utc FROM account_closures WHERE account_id = ?`, accountID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("account closure: closed at: %w", err)
+	}
+	at, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("account closure: closed at: %w", err)
+	}
+	return at, true, nil
+}
+
 // AccountClosed reports whether the account was closed for good.
 func (s *Store) AccountClosed(ctx context.Context, accountID string) (bool, error) {
 	return accountClosedQ(ctx, s.db, accountID)

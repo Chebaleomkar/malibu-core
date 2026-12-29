@@ -143,8 +143,9 @@ type scanResult struct {
 }
 
 // alertPrefixes start the names this check classifies: the payout events, and
-// the card payment events of prepaid/stripe.go (SPEC-005 §7.9).
-var alertPrefixes = []string{"payout_", "provider_payout_", "card_hold_", "card_dispute_"}
+// the card payment and refund events of the prepaid package (SPEC-005 §2.1i,
+// §7.9).
+var alertPrefixes = []string{"payout_", "provider_payout_", "card_hold_", "card_dispute_", "late_payment_unreturned", "stripe_refund_failed"}
 
 func hasPayoutPrefix(v string) bool {
 	for _, p := range alertPrefixes {
@@ -801,7 +802,9 @@ func scannedGoFiles(t *testing.T, root string) []string {
 			out = append(out, m)
 		}
 	}
-	out = append(out, filepath.Join(root, "coordinator", "internal", "prepaid", "stripe.go"))
+	for _, name := range []string{"stripe.go", "account_closure.go"} {
+		out = append(out, filepath.Join(root, "coordinator", "internal", "prepaid", name))
+	}
 	if len(out) < 10 {
 		t.Fatalf("scannedGoFiles found too few files (%d) — layout changed?", len(out))
 	}

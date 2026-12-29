@@ -104,3 +104,5 @@ card_dispute_card_reused	WARN	code	-
 card_dispute_lost	PAGE	code	-
 card_hold_decision_due	WARN	code	-
 card_hold_started	PAGE	code	-
+late_payment_unreturned	WARN	code	-
+stripe_refund_failed	WARN	code	-

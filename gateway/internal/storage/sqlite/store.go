@@ -451,6 +451,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureAccountDeletionTables(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureSelfDeletionTables(ctx); err != nil {
+		return err
+	}
 	// After every usage_events and quota_reservations rebuild above: the
 	// running daily total's triggers read and write both tables.
 	if err := s.ensureQuotaDailyUsage(ctx); err != nil {

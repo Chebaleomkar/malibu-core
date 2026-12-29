@@ -31,8 +31,9 @@ const (
 // the environment), isolated seller egress, the prober, the Coordinator
 // ledger client (coordinator.buyer_url, like routed billing, + service token) and the order book. It checks that the ledger answers and
 // that the order book loads; on any error nothing is started and the
-// caller leaves the marketplace off. stop shuts the runtime down.
-func openSellerMarket(ctx context.Context, cfg config.Config, coordinatorClient *http.Client) (sm *router.SellerMarket, stop func(), err error) {
+// caller leaves the marketplace off. closeDeleted removes the deleted accounts
+// the database may hold. stop shuts the runtime down.
+func openSellerMarket(ctx context.Context, cfg config.Config, coordinatorClient *http.Client, closeDeleted func(context.Context, *router.SellerMarket) error) (sm *router.SellerMarket, stop func(), err error) {
 	mc := cfg.SellerMarketplace
 	store, err := sellermarket.OpenStore(ctx, mc.DBPath)
 	if err != nil {
@@ -91,6 +92,10 @@ func openSellerMarket(ctx context.Context, cfg config.Config, coordinatorClient 
 	if err = book.Start(ctx); err != nil {
 		book.Stop()
 		return nil, nil, fmt.Errorf("seller order book: %w", err)
+	}
+	if err = closeDeleted(ctx, sm); err != nil {
+		book.Stop()
+		return nil, nil, fmt.Errorf("remove deleted seller accounts: %w", err)
 	}
 	if sm.PartnersOnly {
 		slog.Info("seller marketplace self-serve closed; listing limited to the ledger partner track")

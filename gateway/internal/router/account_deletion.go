@@ -2,6 +2,8 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,10 +22,10 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
-// SPEC-006 §5.16 permanent account deletion. An owner asks by email and an
-// operator, who has checked that the account is theirs, deletes it here; there
-// is no buyer route. The account is shut at once, the coordinator closes the
-// billing side (SPEC-005 §2.1i), then the personal data is erased. A
+// SPEC-006 §5.16 permanent account deletion. The owner deletes the account
+// (account_deletion_self.go), or asks by email and an operator, who has checked
+// that the account is theirs, deletes it here. The account is shut at once, the
+// coordinator closes the billing side (SPEC-005 §2.1i), then the personal data is erased. A
 // background worker finishes whatever a failure, Stripe or an open card dispute
 // left over.
 
@@ -40,6 +42,10 @@ const (
 
 	deletionBlockerPartner   = "partner_account"
 	deletionBlockerReferrals = "affiliate_earnings_unpaid"
+
+	// deletionStepBillingBlocked: billing refused after the account was shut.
+	// It may never clear by itself.
+	deletionStepBillingBlocked = "billing_blocked"
 )
 
 var (
@@ -49,6 +55,7 @@ var (
 
 type accountDeletionStore interface {
 	FindAccountsForDeletion(ctx context.Context, query string, wallets []string, limit int) ([]storage.DeletionCandidate, error)
+	ListAccountIdentities(ctx context.Context, accountID string) ([]storage.AccountIdentity, error)
 	LookupAccountDeletion(ctx context.Context, accountID string) (*storage.AccountDeletionState, error)
 	BeginAccountDeletion(ctx context.Context, req storage.AccountDeletionRequest) error
 	RecordAccountDeletionWaiver(ctx context.Context, accountID, waivedAmount, requestID, auditEventID string, now time.Time) error
@@ -56,6 +63,7 @@ type accountDeletionStore interface {
 	MarkAccountDeletionDone(ctx context.Context, accountID string, now time.Time) error
 	MarkAccountDeletionDoneIfAttempt(ctx context.Context, accountID string, expectedAttempts int, now time.Time) (bool, error)
 	DueAccountDeletions(ctx context.Context, now time.Time, limit int) ([]string, error)
+	ListClosedAccountIDs(ctx context.Context) ([]string, error)
 	DeferAccountDeletion(ctx context.Context, accountID, reason string, now time.Time) error
 }
 
@@ -335,8 +343,13 @@ func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, st
 		writeError(w, http.StatusConflict, "invalid_request_error", "account_deletion_blocked", "This account cannot be deleted yet: "+strings.Join(preview.Blockers, ", "))
 		return false, ""
 	}
+	identities, err := store.ListAccountIdentities(r.Context(), accountID)
+	if err != nil {
+		writeDeletionUnavailable(w)
+		return false, ""
+	}
 	err = store.BeginAccountDeletion(r.Context(), storage.AccountDeletionRequest{
-		AccountID: accountID, Note: note, WaivedEarnings: waived, WalletSeller: walletSeller, RequestID: requestID(r), AuditEventID: mustID("audit"), Now: s.now(),
+		AccountID: accountID, Note: note, WaivedEarnings: waived, WalletSeller: walletSeller, SignInHashes: s.signInHashes(identities), RequestID: requestID(r), AuditEventID: mustID("audit"), Now: s.now(),
 	})
 	if err != nil && !errors.Is(err, storage.ErrAccountDeletionStarted) {
 		slog.Error("account deletion could not start", "request_id", requestID(r), "error", err)
@@ -416,9 +429,60 @@ func (s *Server) finishAccountDeletion(ctx context.Context, store accountDeletio
 	// The step may have used up the deadline; the retry must be recorded.
 	dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer dcancel()
+	refused := step == deletionStepBillingBlocked
+	if step == "billing" {
+		// An outage does not lift an earlier refusal: support still has to act.
+		if state, err := store.LookupAccountDeletion(dctx, accountID); err == nil && state != nil && state.LastStep == deletionStepBillingBlocked {
+			step = deletionStepBillingBlocked
+		}
+	}
 	if err := store.DeferAccountDeletion(dctx, accountID, step, s.now()); err != nil {
 		slog.Warn("account deletion retry not recorded", "account_id", accountID, "error", err)
 	}
+	if refused {
+		s.reportBlockedDeletion(dctx, accountID)
+	}
+}
+
+// reportBlockedDeletion opens one support ticket for a deletion that billing
+// refuses: the owner is locked out and a subscription may still run, so staff
+// have to settle it. A ticket resolved while billing still refuses is opened
+// again. It goes with the account's data once the deletion finishes.
+func (s *Server) reportBlockedDeletion(ctx context.Context, accountID string) {
+	sum := sha256.Sum256([]byte("deletion_blocked\x00" + accountID))
+	id := "tkt_del_" + hex.EncodeToString(sum[:12])
+	now := s.now()
+	existing, _, err := s.store.AdminGetSupportTicket(ctx, id)
+	if err == nil {
+		if existing.Status != "resolved" && existing.Status != "closed" {
+			return
+		}
+		reopened, _, err := s.store.AdminPatchSupportTicket(ctx, storage.SupportAdminPatchParams{TicketID: id, Status: "open", Now: now})
+		if err != nil {
+			slog.Error("blocked account deletion ticket not reopened", "account_id", accountID, "error", err)
+			return
+		}
+		s.supportWebhook().enqueue(supportEventFor("ticket.created", reopened, "", now))
+		return
+	}
+	if !errors.Is(err, storage.ErrNotFound) {
+		slog.Error("blocked account deletion not reported to support", "account_id", accountID, "error", err)
+		return
+	}
+	ticket := storage.SupportTicket{
+		TicketID: id, AccountID: accountID, Channel: "console_ticket", Category: "billing",
+		Subject: "Account deletion is stuck: billing refused it", Status: "open", Priority: "urgent", HandlerMode: "human_only",
+		LastUserActivity: now, CreatedAt: now, UpdatedAt: now,
+	}
+	msg := storage.SupportTicketMessage{
+		MessageID: mustID("tmsg"), TicketID: id, SenderRole: "user", SenderLabel: "Malibu system", CreatedAt: now,
+		Body: "The account is closed, but billing refused to close because something is unsettled, such as new earnings. A subscription may still renew. Settle it, then repeat the deletion in the staff tool.",
+	}
+	if err := s.store.CreateSupportTicket(ctx, ticket, msg, 0, storage.SupportVisitorLimits{}); err != nil {
+		slog.Error("blocked account deletion not reported to support", "account_id", accountID, "error", err)
+		return
+	}
+	s.supportWebhook().enqueue(supportEventFor("ticket.created", ticket, msg.MessageID, now))
 }
 
 // runAccountDeletionSteps returns the step that did not finish, or "".
@@ -428,7 +492,7 @@ func (s *Server) runAccountDeletionSteps(ctx context.Context, store accountDelet
 	closure, err := s.closeBilling(ctx, accountID, waivedAmount)
 	switch {
 	case errors.Is(err, errDeletionBlocked):
-		return "billing_blocked", err
+		return deletionStepBillingBlocked, err
 	case err != nil:
 		return "billing", err
 	}
@@ -503,7 +567,10 @@ func (s *Server) closeSeller(ctx context.Context, accountID string) error {
 		if s.cfg.SellerMarketplace.Enabled {
 			return errors.New("seller marketplace is not running")
 		}
-		return nil
+		return s.withRetiredSeller(ctx, func(store *sellermarket.Store) error {
+			_, err := store.CloseSellerAccount(ctx, accountID, s.now())
+			return err
+		})
 	}
 	offers, err := sm.Store.CloseSellerAccount(ctx, accountID, s.now())
 	if err != nil {
@@ -518,11 +585,18 @@ func (s *Server) closeSeller(ctx context.Context, accountID string) error {
 // walletSellerKnown reports whether the id is that of a seller who signed in
 // with a wallet only (SPEC-056): such an account has no accounts row.
 func (s *Server) walletSellerKnown(ctx context.Context, accountID string) (bool, error) {
-	sm := s.sellerMarket.Load()
-	if sm == nil || !strings.HasPrefix(accountID, sellermarket.SellerWalletAccountPrefix) {
+	if !strings.HasPrefix(accountID, sellermarket.SellerWalletAccountPrefix) {
 		return false, nil
 	}
-	return sm.Store.SellerAccountKnown(ctx, accountID)
+	if sm := s.sellerMarket.Load(); sm != nil {
+		return sm.Store.SellerAccountKnown(ctx, accountID)
+	}
+	var known bool
+	err := s.withRetiredSeller(ctx, func(store *sellermarket.Store) (err error) {
+		known, err = store.SellerAccountKnown(ctx, accountID)
+		return err
+	})
+	return known, err
 }
 
 // appendWalletSellers adds the wallet-only seller accounts of the query and of
@@ -555,6 +629,11 @@ func (s *Server) appendWalletSellers(ctx context.Context, store accountDeletionS
 			return nil, err
 		}
 		known, err := s.walletSellerKnown(ctx, id)
+		if errors.Is(err, errRetiredSeller) {
+			// A broken leftover must not hide the other accounts.
+			slog.Error("wallet-only seller account not looked up", "error", err)
+			err = nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -622,7 +701,8 @@ func (s *Server) purgeStickyRouting(ctx context.Context, accountID string) error
 	return nil
 }
 
-// RunAccountDeletionWorker finishes started deletions until ctx ends.
+// RunAccountDeletionWorker finishes started deletions and ends sign-in holds
+// until ctx ends.
 func (s *Server) RunAccountDeletionWorker(ctx context.Context, interval time.Duration) {
 	store, ok := s.store.(accountDeletionStore)
 	if !ok {
@@ -631,6 +711,7 @@ func (s *Server) RunAccountDeletionWorker(ctx context.Context, interval time.Dur
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
+		s.expireSignInHolds(ctx)
 		s.workAccountDeletions(ctx, store)
 		select {
 		case <-ctx.Done():
@@ -640,7 +721,23 @@ func (s *Server) RunAccountDeletionWorker(ctx context.Context, interval time.Dur
 	}
 }
 
+func (s *Server) expireSignInHolds(ctx context.Context) {
+	store, ok := s.store.(signInHoldStore)
+	if !ok {
+		return
+	}
+	leave, ok := s.EnterBackgroundWriter()
+	if !ok {
+		return
+	}
+	defer leave()
+	if err := store.ExpireSignInHolds(ctx, s.now()); err != nil && ctx.Err() == nil {
+		slog.Warn("sign-in hold expiry failed", "error", err)
+	}
+}
+
 func (s *Server) workAccountDeletions(ctx context.Context, store accountDeletionStore) {
+	s.cleanRetiredSeller(ctx)
 	due, err := store.DueAccountDeletions(ctx, s.now(), deletionsPerTick)
 	if err != nil {
 		if ctx.Err() == nil {
