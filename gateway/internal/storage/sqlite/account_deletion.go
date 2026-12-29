@@ -479,6 +479,15 @@ func (s *Store) MarkAccountDeletionDoneIfAttempt(ctx context.Context, accountID 
 	return n == 1, nil
 }
 
+// ListDeletedAccountIDs lists every account whose deletion has started.
+func (s *Store) ListDeletedAccountIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT account_id FROM account_deletions ORDER BY account_id`)
+	if err != nil {
+		return nil, err
+	}
+	return scanIDs(rows)
+}
+
 // DueAccountDeletions lists deletions whose clean-up should run now.
 func (s *Store) DueAccountDeletions(ctx context.Context, now time.Time, limit int) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `

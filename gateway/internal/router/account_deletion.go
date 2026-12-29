@@ -63,6 +63,7 @@ type accountDeletionStore interface {
 	MarkAccountDeletionDone(ctx context.Context, accountID string, now time.Time) error
 	MarkAccountDeletionDoneIfAttempt(ctx context.Context, accountID string, expectedAttempts int, now time.Time) (bool, error)
 	DueAccountDeletions(ctx context.Context, now time.Time, limit int) ([]string, error)
+	ListDeletedAccountIDs(ctx context.Context) ([]string, error)
 	DeferAccountDeletion(ctx context.Context, accountID, reason string, now time.Time) error
 }
 
@@ -566,7 +567,12 @@ func (s *Server) closeSeller(ctx context.Context, accountID string) error {
 		if s.cfg.SellerMarketplace.Enabled {
 			return errors.New("seller marketplace is not running")
 		}
-		return nil
+		retired, err := s.retiredSellerStore(ctx)
+		if retired == nil || err != nil {
+			return err
+		}
+		_, err = retired.CloseSellerAccount(ctx, accountID, s.now())
+		return err
 	}
 	offers, err := sm.Store.CloseSellerAccount(ctx, accountID, s.now())
 	if err != nil {
@@ -581,11 +587,17 @@ func (s *Server) closeSeller(ctx context.Context, accountID string) error {
 // walletSellerKnown reports whether the id is that of a seller who signed in
 // with a wallet only (SPEC-056): such an account has no accounts row.
 func (s *Server) walletSellerKnown(ctx context.Context, accountID string) (bool, error) {
-	sm := s.sellerMarket.Load()
-	if sm == nil || !strings.HasPrefix(accountID, sellermarket.SellerWalletAccountPrefix) {
+	if !strings.HasPrefix(accountID, sellermarket.SellerWalletAccountPrefix) {
 		return false, nil
 	}
-	return sm.Store.SellerAccountKnown(ctx, accountID)
+	if sm := s.sellerMarket.Load(); sm != nil {
+		return sm.Store.SellerAccountKnown(ctx, accountID)
+	}
+	retired, err := s.retiredSellerStore(ctx)
+	if retired == nil || err != nil {
+		return false, err
+	}
+	return retired.SellerAccountKnown(ctx, accountID)
 }
 
 // appendWalletSellers adds the wallet-only seller accounts of the query and of
@@ -721,6 +733,7 @@ func (s *Server) expireSignInHolds(ctx context.Context) {
 }
 
 func (s *Server) workAccountDeletions(ctx context.Context, store accountDeletionStore) {
+	s.cleanRetiredSeller(ctx)
 	due, err := store.DueAccountDeletions(ctx, s.now(), deletionsPerTick)
 	if err != nil {
 		if ctx.Err() == nil {

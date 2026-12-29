@@ -229,6 +229,7 @@ type Server struct {
 	policyStateMu     sync.Mutex // guards policyState in-memory telemetry only (never held across I/O)
 	policyState       runtimePolicyPollState
 	sellerMarket      atomic.Pointer[SellerMarket] // SPEC-056 /v1/seller/* API; nil = off
+	retiredSeller     retiredSeller
 	// unlimitedSlots, unlimitedPacedLog, and unlimitedEntitled serve the
 	// Unlimited Plan (unlimited_plan.go).
 	unlimitedSlots      unlimitedSlots

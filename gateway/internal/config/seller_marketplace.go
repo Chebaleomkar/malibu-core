@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -99,6 +100,21 @@ func (c SellerMarketplaceConfig) PartnerAccountSet() map[string]struct{} {
 		}
 	}
 	return out
+}
+
+// RetiredSellerDBPath is where a seller marketplace that is switched off may
+// have left its database: seller_marketplace.db_path, or seller-market.db next
+// to the gateway database. It is "" while the marketplace is on.
+func (c Config) RetiredSellerDBPath() string {
+	switch {
+	case c.SellerMarketplace.Enabled:
+		return ""
+	case strings.TrimSpace(c.SellerMarketplace.DBPath) != "":
+		return c.SellerMarketplace.DBPath
+	case c.Storage.Driver != "sqlite" || c.Storage.DBPath == "":
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.Storage.DBPath), "seller-market.db")
 }
 
 func (c *SellerMarketplaceConfig) resolveEnv() error {

@@ -649,7 +649,9 @@ The coordinator and the gateway can go in either order. Before the coordinator:
                        WHERE d.payment_intent_id = p.payment_intent_id
                          AND d.status IN ('open', 'lost'));
    ```
-   Those with `clawback_offset_credits` above 0 are only reported, not refunded.
+   Those with `clawback_offset_credits` above 0 are only reported, not refunded. Before this version a debt settled by a won
+   dispute was not written there: for a listed payment with a `won` dispute, check
+   the account's ledger, and treat it as in step 2 if it settled a debt.
 2. Look for payments that were already paid back outside Stripe; they would be paid
    twice. If there is one, do not deploy, and escalate: nothing here can leave out a
    single payment.
