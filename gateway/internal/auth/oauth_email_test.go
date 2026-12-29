@@ -27,11 +27,12 @@ func TestGitHubAuthURLRequestsUserEmailScope(t *testing.T) {
 }
 
 type githubFake struct {
-	userEmail    string
-	emailsStatus int
-	emails       any
-	emailsCalls  atomic.Int32
-	sawBearer    atomic.Bool
+	userEmail     string
+	userCreatedAt string
+	emailsStatus  int
+	emails        any
+	emailsCalls   atomic.Int32
+	sawBearer     atomic.Bool
 }
 
 func (f *githubFake) server(t *testing.T) *httptest.Server {
@@ -41,7 +42,11 @@ func (f *githubFake) server(t *testing.T) *httptest.Server {
 		_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "gho_test", "scope": "read:user,user:email"})
 	})
 	mux.HandleFunc("/user", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": 4242, "email": f.userEmail})
+		body := map[string]any{"id": 4242, "email": f.userEmail}
+		if f.userCreatedAt != "" {
+			body["created_at"] = f.userCreatedAt
+		}
+		_ = json.NewEncoder(w).Encode(body)
 	})
 	mux.HandleFunc("/user/emails", func(w http.ResponseWriter, r *http.Request) {
 		f.emailsCalls.Add(1)
@@ -88,7 +93,12 @@ func TestGitHubExchangeEmailSelection(t *testing.T) {
 		want        string
 		wantEmailsQ bool
 	}{
-		{name: "public profile email kept, no emails call", fake: &githubFake{userEmail: "pub@example.com"}, want: "pub@example.com"},
+		{name: "public profile email confirmed via /user/emails", fake: &githubFake{userEmail: "pub@example.com", emails: []ghEmail{
+			{"pub@example.com", true, true},
+		}}, want: "pub@example.com", wantEmailsQ: true},
+		{name: "unverified public profile email dropped", fake: &githubFake{userEmail: "pub@example.com", emails: []ghEmail{
+			{"pub@example.com", true, false},
+		}}, want: "", wantEmailsQ: true},
 		{name: "primary verified preferred", fake: &githubFake{emails: []ghEmail{
 			{"other@example.com", false, true}, {"prim@example.com", true, true},
 		}}, want: "prim@example.com", wantEmailsQ: true},
@@ -157,5 +167,36 @@ func TestDeliverableEmail(t *testing.T) {
 		if got := DeliverableEmail(email); got != want {
 			t.Errorf("DeliverableEmail(%q) = %v, want %v", email, got, want)
 		}
+	}
+}
+
+func TestGitHubExchangeCreatedAtBestEffort(t *testing.T) {
+	id := exchangeWith(t, &githubFake{userEmail: "ok@example.com", userCreatedAt: "2024-06-01T12:34:56Z", emails: []ghEmail{{"ok@example.com", true, true}}})
+	if id.ProviderCreatedAt.IsZero() || id.ProviderCreatedAt.Year() != 2024 {
+		t.Fatalf("expected parsed 2024 created_at, got %v", id.ProviderCreatedAt)
+	}
+	malformed := exchangeWith(t, &githubFake{userEmail: "ok@example.com", userCreatedAt: "not-a-timestamp", emails: []ghEmail{{"ok@example.com", true, true}}})
+	if !malformed.ProviderCreatedAt.IsZero() {
+		t.Fatalf("expected zero created_at for malformed value, got %v", malformed.ProviderCreatedAt)
+	}
+	missing := exchangeWith(t, &githubFake{userEmail: "ok@example.com", emails: []ghEmail{{"ok@example.com", true, true}}})
+	if !missing.ProviderCreatedAt.IsZero() {
+		t.Fatalf("expected zero created_at for missing value, got %v", missing.ProviderCreatedAt)
+	}
+}
+
+func TestGitHubExchangeWithoutEmailsURLDropsProfileEmail(t *testing.T) {
+	srv := (&githubFake{userEmail: "unverified@example.com"}).server(t)
+	p := NewGitHubProvider(config.GitHubOAuthConfig{
+		ClientID: "cid", ClientSecret: "secret",
+		TokenURL: srv.URL + "/token", UserURL: srv.URL + "/user",
+		EmailsURL: "",
+	}, srv.Client())
+	id, err := p.Exchange(context.Background(), "code", "https://api.malibu.tech/auth/github/callback")
+	if err != nil {
+		t.Fatalf("Exchange must not fail: %v", err)
+	}
+	if id.Email != "" {
+		t.Fatalf("unverified profile email must be dropped when EmailsURL is empty, got %q", id.Email)
 	}
 }

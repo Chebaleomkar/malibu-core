@@ -13,18 +13,19 @@ import (
 
 // VerifiedAccountRequest describes an atomic lookup, verified-email link, or
 // new-account creation for providers in the shared verified-email group
-// (google, apple, email). GitHub is intentionally excluded and stays isolated.
+// (google, apple, email, and github with verified deliverable email).
 type VerifiedAccountRequest struct {
-	Provider       string
-	ProviderUserID string
-	Email          string
-	LinkByEmail    bool
-	AccountID      string
-	SignupEventID  string
-	ClientIP       string
-	WindowStart    time.Time
-	Caps           []storage.IssuanceCap
-	Now            time.Time
+	Provider          string
+	ProviderUserID    string
+	Email             string
+	ProviderCreatedAt *time.Time
+	LinkByEmail       bool
+	AccountID         string
+	SignupEventID     string
+	ClientIP          string
+	WindowStart       time.Time
+	Caps              []storage.IssuanceCap
+	Now               time.Time
 	// Optional single-use Apple identity token hash to consume in the same
 	// transaction as account resolution and key minting.
 	TokenHash      []byte
@@ -84,7 +85,7 @@ func isApplePrivateRelayEmail(email string) bool {
 
 func isVerifiedLinkProvider(provider string) bool {
 	switch provider {
-	case "google", "apple", "email":
+	case "google", "apple", "email", "github":
 		return true
 	default:
 		return false
@@ -209,10 +210,22 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 			return VerifiedAccountResult{}, storage.ErrAccountInactive
 		}
 		if strings.TrimSpace(storedEmail) == "" && email != "" && !emailPrivate {
+			emailVerified := 0
+			if req.Provider == "github" {
+				emailVerified = 1
+			}
 			if _, err := tx.ExecContext(ctx, `
-				UPDATE account_identities SET email = ?
+				UPDATE account_identities SET email = ?, provider_email_verified = CASE WHEN ? = 1 THEN 1 ELSE provider_email_verified END
 				WHERE provider = ? AND provider_user_id = ? AND email = ''`,
-				email, req.Provider, req.ProviderUserID); err != nil {
+				email, emailVerified, req.Provider, req.ProviderUserID); err != nil {
+				return VerifiedAccountResult{}, err
+			}
+		} else if req.Provider == "github" && email != "" && !emailPrivate &&
+			storage.CanonicalEmail(storedEmail) == storage.CanonicalEmail(email) {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE account_identities SET provider_email_verified = 1
+				WHERE provider = 'github' AND provider_user_id = ? AND provider_email_verified = 0`,
+				req.ProviderUserID); err != nil {
 				return VerifiedAccountResult{}, err
 			}
 		}
@@ -232,8 +245,8 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 		return VerifiedAccountResult{}, err
 	}
 
-	// 2. Symmetric verified-email link across ('google', 'apple', 'email').
-	// Scan ALL matching accounts in those three providers (including accounts
+	// 2. Symmetric verified-email link across ('google', 'apple', 'email', 'github').
+	// Scan ALL matching accounts in those providers (including accounts
 	// that already hold req.Provider) so a suspended/blocked account can never
 	// be bypassed by signing in with another identity sharing the same email.
 	if req.LinkByEmail && email != "" && !emailPrivate {
@@ -250,7 +263,7 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 					SELECT a.account_id, a.status, a.quota_class, a.concurrency_class, a.privacy_required, a.created_at, i.provider, i.email
 					FROM account_identities i
 					JOIN accounts a ON a.account_id = i.account_id
-					WHERE i.provider IN ('google', 'apple', 'email')
+					WHERE (i.provider IN ('google', 'apple', 'email') OR (i.provider = 'github' AND i.provider_email_verified = 1))
 					  AND i.email <> ''
 					  AND lower(i.email) LIKE ?`, "%@"+domain)
 				if err != nil {
@@ -302,10 +315,18 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 			}
 			if len(candidates) == 1 {
 				target := candidates[0]
+				var providerCreated any
+				if req.ProviderCreatedAt != nil && !req.ProviderCreatedAt.IsZero() {
+					providerCreated = encodeTime(req.ProviderCreatedAt.UTC())
+				}
+				emailVerified := 0
+				if req.Provider == "github" && email != "" && !emailPrivate {
+					emailVerified = 1
+				}
 				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO account_identities(account_id, provider, provider_user_id, email, created_at)
-					VALUES(?, ?, ?, ?, ?)`,
-					target.AccountID, req.Provider, req.ProviderUserID, email, encodeTime(now)); err != nil {
+					INSERT INTO account_identities(account_id, provider, provider_user_id, email, provider_created_at_utc, provider_email_verified, created_at)
+					VALUES(?, ?, ?, ?, ?, ?, ?)`,
+					target.AccountID, req.Provider, req.ProviderUserID, email, providerCreated, emailVerified, encodeTime(now)); err != nil {
 					return VerifiedAccountResult{}, err
 				}
 				return VerifiedAccountResult{Account: target, LinkedExisting: true, Email: email}, nil
@@ -339,10 +360,18 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 		acct.AccountID, acct.Status, acct.QuotaClass, acct.ConcurrencyClass, 0, encodeTime(now)); err != nil {
 		return VerifiedAccountResult{}, err
 	}
+	var providerCreated any
+	if req.ProviderCreatedAt != nil && !req.ProviderCreatedAt.IsZero() {
+		providerCreated = encodeTime(req.ProviderCreatedAt.UTC())
+	}
+	emailVerified := 0
+	if req.Provider == "github" && email != "" && !emailPrivate {
+		emailVerified = 1
+	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO account_identities(account_id, provider, provider_user_id, email, created_at)
-		VALUES(?, ?, ?, ?, ?)`,
-		acct.AccountID, req.Provider, req.ProviderUserID, email, encodeTime(now)); err != nil {
+		INSERT INTO account_identities(account_id, provider, provider_user_id, email, provider_created_at_utc, provider_email_verified, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		acct.AccountID, req.Provider, req.ProviderUserID, email, providerCreated, emailVerified, encodeTime(now)); err != nil {
 		return VerifiedAccountResult{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `

@@ -65,6 +65,69 @@ func (c *stripeAPIClient) AddRadarListItem(ctx context.Context, listID, value st
 	return err
 }
 
+// RemoveRadarListItem removes value from a Radar value list if present. A
+// missing item counts as removed so callers are safely idempotent. Paginates
+// through all matching pages up to a safe bound.
+func (c *stripeAPIClient) RemoveRadarListItem(ctx context.Context, listID, value string) error {
+	listID = strings.TrimSpace(listID)
+	value = strings.TrimSpace(value)
+	if listID == "" || value == "" {
+		return nil
+	}
+	const maxPages = 50
+	var toDelete []string
+	startingAfter := ""
+	for page := 0; page < maxPages; page++ {
+		q := url.Values{}
+		q.Set("value_list", listID)
+		q.Set("value", value)
+		q.Set("limit", "100")
+		if startingAfter != "" {
+			q.Set("starting_after", startingAfter)
+		}
+		var list struct {
+			Data []struct {
+				ID    string `json:"id"`
+				Value string `json:"value"`
+			} `json:"data"`
+			HasMore bool `json:"has_more"`
+		}
+		if _, err := c.doUnlimited(ctx, http.MethodGet, "/v1/radar/value_list_items?"+q.Encode(), nil, "", &list); err != nil {
+			var uErr *url.Error
+			if errors.As(err, &uErr) {
+				err = uErr.Err
+			}
+			return err
+		}
+		for _, it := range list.Data {
+			if id := strings.TrimSpace(it.ID); it.Value == value && id != "" {
+				toDelete = append(toDelete, id)
+			}
+		}
+		if !list.HasMore || len(list.Data) == 0 {
+			for _, id := range toDelete {
+				apiErr, err := c.doUnlimited(ctx, http.MethodDelete, "/v1/radar/value_list_items/"+url.PathEscape(id), nil, "", nil)
+				if apiErr != nil && apiErr.HTTPStatus == http.StatusNotFound {
+					continue
+				}
+				if apiErr != nil {
+					return apiErr
+				}
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		next := strings.TrimSpace(list.Data[len(list.Data)-1].ID)
+		if next == "" || next == startingAfter {
+			return errors.New("radar list pagination did not advance")
+		}
+		startingAfter = next
+	}
+	return errors.New("radar list pagination exceeded max pages")
+}
+
 // radarItemRefused reports whether Stripe refused this one item, rather than
 // the key, the list, the request rate or a passing conflict.
 func radarItemRefused(err error) bool {
