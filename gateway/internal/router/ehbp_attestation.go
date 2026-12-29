@@ -73,14 +73,16 @@ func (s *Server) handleEHBPAttestation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "ehbp_disabled", "EHBP is disabled")
 		return
 	}
-	if s.publicStatsLimits != nil {
-		ip := s.clientIP(r)
-		if ip == "" {
-			ip = "unknown"
+	if s.publicStatsLimits != nil || s.regionalStatsLimits != nil || s.regionalKeylessLimits != nil {
+		verifiedKeyID := ""
+		if s.isTrustedRegionalIngress(r) {
+			if v, ok := s.resolveVerifiedRegionalKey(r); ok {
+				verifiedKeyID = v.KeyID
+			}
 		}
-		decision := s.publicStatsLimits.allow(ip+"|"+ehbpAttestationPath, s.now())
+		decision := s.publicReadRateDecision(r, ehbpAttestationPath, verifiedKeyID, s.now())
 		if !decision.Admitted {
-			w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+			w.Header().Set("Retry-After", strconv.Itoa(max(1, decision.RetryAfterSeconds)))
 			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many attestation requests")
 			return
 		}

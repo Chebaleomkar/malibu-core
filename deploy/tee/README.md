@@ -1029,14 +1029,44 @@ from its TLS SNI gets 421 and cannot reach the main site's routes through a
 regional session. config-init refuses a `TLS_DOMAIN` equal to the regional
 hostname.
 
-Limits that count per client IP and remain on allowed paths are shared by
-every buyer on the regional site: the public-read limit on
-`/v1/ehbp/attestation`, `/v1/ehbp/upstream-evidence/*` and `/v1/models`
-without a key, and the per-client bounds while the primary switches. One
-client can use up the attestation limit for all of them, so a regional
-client that gets 429 from `/v1/ehbp/attestation` should fall back to the main
-hostname, and the regional hostname is not offered as the default for sealed
-clients until the gateway can tell regional buyers apart.
+Caddy strips `X-Malibu-Ingress` on the main and ops sites
+(`header_up -X-Malibu-Ingress`) and sets `X-Malibu-Ingress: regional` on the
+regional site (`header_up X-Malibu-Ingress regional`). The gateway trusts that
+header only from a configured trusted proxy peer (`proxy.trusted_cidrs`) and
+only for the exact single value `regional`.
+
+For trusted regional requests, the gateway separates buyers instead of sharing
+one IP bucket:
+
+- Authenticated regional requests to `/v1/ehbp/attestation` and
+  `/v1/ehbp/upstream-evidence/*` bucket rate limits by verified API key ID
+  in a dedicated limiter separate from main-site IP buckets. On
+  `/v1/ehbp/attestation`, unverified, invalid, revoked or ambiguous bearer
+  tokens fall back to the shared keyless regional bucket; on
+  `/v1/ehbp/upstream-evidence/*`, missing, invalid or revoked tokens are
+  rejected with `401`/`403` before rate limiting. Speculative regional key
+  lookups use a bounded negative cache and concurrency limit so bogus tokens
+  cannot saturate the database read pool. Authenticated `/v1/models` requests
+  bypass the public-read limiter.
+- Keyless regional `/v1/ehbp/attestation` and `/v1/models` requests use a
+  dedicated higher bounded keyless regional budget (600 RPM, backed by the
+  in-memory caches and isolated from main-site IP eviction) and still return
+  `429` with an integer `Retry-After`.
+- During a primary switch (`switch_hold.go`), authenticated regional requests
+  (using `Authorization: Bearer`, or `X-Api-Key` on Anthropic message paths)
+  bucket per-client held/forwarded/body caps by verified account ID (falling
+  back to key ID), while keyless, seller, wallet-session and unauthenticated
+  regional requests share a smaller bounded keyless regional cap (`64` held,
+  `128` forwards, `32 MiB` bodies). Aggregate regional caps (`384` held, `768`
+  forwards, `96 MiB` bodies) keep regional traffic below the global switch-hold
+  buffers. `PeerForwardHandler` strips `X-Malibu-Ingress`, so forwarded
+  discovery reads during a brief handoff fall back to the shared proxy IP cap.
+- SDKs handle `429` on `/v1/ehbp/attestation` in a separate SDK release (keep
+  the cached verified key and honor bounded `Retry-After`, with bounded retries
+  on cold start).
+
+The regional hostname stays non-default for sealed clients until the gateway
+release carrying this change is deployed and verified live.
 
 Before the gateway deploy that first serves the hostname:
 

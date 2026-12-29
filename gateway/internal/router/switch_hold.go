@@ -96,9 +96,12 @@ type switchHoldState struct {
 	closing    bool // no new forwards: the databases are about to go
 	stopWatch  context.CancelFunc
 
-	held     int
-	bytes    int64
-	forwards int
+	held             int
+	bytes            int64
+	forwards         int
+	regionalHeld     int
+	regionalBytes    int64
+	regionalForwards int
 
 	total, refused, forwarded int
 }
@@ -245,18 +248,47 @@ func holdable(r *http.Request) bool {
 }
 
 // awaitSwitch decides about a request that met the fence. With switchForward
-// the caller owns one forward and must call leaveForward.
-func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) switchAnswer {
+// the caller owns one forward on the returned client key and must pass it to
+// forwardToPeer (which calls leaveForward with that exact key).
+func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) (switchAnswer, string) {
 	if s.replicationFence.hooks.Peer == nil || !holdable(r) {
-		return switchRefuse
+		return switchRefuse, ""
 	}
 	h := &s.switchHold
+	// Reject oversized or closed/saturated switch-hold requests before any
+	// speculative regional key lookup touches HMAC/SQLite.
+	if headerBytes(r) > switchHoldMaxHeader {
+		h.mu.Lock()
+		h.refused++
+		h.mu.Unlock()
+		return switchRefuse, ""
+	}
+	h.mu.Lock()
+	if s.replicationFence.open() {
+		h.mu.Unlock()
+		return switchServe, ""
+	}
+	isTrustedReg := s.isTrustedRegionalIngress(r)
+	if h.closing || (!h.open && !h.forwarding) ||
+		(h.forwarding && (h.forwards >= switchForwardMax || (isTrustedReg && h.regionalForwards >= switchRegionalMaxForwards))) ||
+		(!h.forwarding && (h.held >= switchHoldMaxRequests || (isTrustedReg && h.regionalHeld >= switchRegionalMaxHeld))) {
+		h.refused++
+		h.mu.Unlock()
+		return switchRefuse, ""
+	}
+	h.mu.Unlock()
+
 	key := s.switchClientKey(r)
+	isRegional := isRegionalSwitchKey(key)
+	maxHeld, maxForwards, _ := switchClientLimits(key)
 	h.mu.Lock()
 	placed, until := false, time.Time{}
-	leave := func(a switchAnswer) switchAnswer { // called with h.mu
+	leave := func(a switchAnswer) (switchAnswer, string) { // called with h.mu
 		if placed {
 			h.held--
+			if isRegional {
+				h.regionalHeld--
+			}
 			h.clientLocked(key).held--
 		}
 		if a == switchRefuse {
@@ -264,7 +296,7 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) switchAnswe
 		}
 		h.dropLocked(key)
 		h.mu.Unlock()
-		return a
+		return a, key
 	}
 	for {
 		if s.replicationFence.open() && !(placed && h.confirming) {
@@ -272,11 +304,16 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) switchAnswe
 		}
 		if h.forwarding {
 			c := h.clientLocked(key)
-			if h.closing || h.forwards >= switchForwardMax || c.forwards >= switchClientMaxForwards {
+			if h.closing || h.forwards >= switchForwardMax ||
+				(isRegional && h.regionalForwards >= switchRegionalMaxForwards) ||
+				c.forwards >= maxForwards {
 				return leave(switchRefuse)
 			}
 			c.forwards++
 			h.forwards++
+			if isRegional {
+				h.regionalForwards++
+			}
 			h.forwarded++
 			return leave(switchForward)
 		}
@@ -289,12 +326,17 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) switchAnswe
 		}
 		if !placed {
 			c := h.clientLocked(key)
-			if h.held >= switchHoldMaxRequests || c.held >= switchClientMaxHeld || headerBytes(r) > switchHoldMaxHeader {
+			if h.held >= switchHoldMaxRequests ||
+				(isRegional && h.regionalHeld >= switchRegionalMaxHeld) ||
+				c.held >= maxHeld || headerBytes(r) > switchHoldMaxHeader {
 				return leave(switchRefuse)
 			}
 			placed = true
 			start := time.Now()
 			h.held++
+			if isRegional {
+				h.regionalHeld++
+			}
 			c.held++
 			h.total++
 			h.mu.Unlock()
@@ -309,9 +351,9 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) switchAnswe
 				until = limit
 			}
 			if err != nil {
-				a := leave(switchGone)
+				a, k := leave(switchGone)
 				s.writeHeldBodyError(w, r, err)
-				return a
+				return a, k
 			}
 			continue
 		}
@@ -329,15 +371,31 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) switchAnswe
 		h.mu.Lock()
 		if gone {
 			// It may still read, after it closed only its own side.
-			a := leave(switchGone)
+			a, k := leave(switchGone)
 			s.writeReplicationFenced(w, r)
-			return a
+			return a, k
 		}
 	}
 }
 
 // switchClientKey is the client that the bounds for one client count.
-func (s *Server) switchClientKey(r *http.Request) string { return signupIPKey(s.clientIP(r)) }
+// On trusted regional ingress, authenticated buyer API keys are bucketed by
+// verified account ID (falling back to key ID), while keyless/unauthenticated
+// regional requests share one smaller bounded regional bucket.
+func (s *Server) switchClientKey(r *http.Request) string {
+	if s.isTrustedRegionalIngress(r) {
+		if v, ok := s.resolveVerifiedRegionalKey(r); ok {
+			if v.AccountID != "" {
+				return "regional\x00acct\x00" + v.AccountID
+			}
+			if v.KeyID != "" {
+				return "regional\x00key\x00" + v.KeyID
+			}
+		}
+		return switchRegionalKeylessClientKey
+	}
+	return signupIPKey(s.clientIP(r))
+}
 
 func headerBytes(r *http.Request) int {
 	n := len(r.RequestURI) + len(r.Host)
@@ -354,6 +412,9 @@ func (s *Server) leaveForward(key string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.forwards--
+	if isRegionalSwitchKey(key) {
+		h.regionalForwards--
+	}
 	h.clientLocked(key).forwards--
 	h.dropLocked(key)
 }
@@ -482,11 +543,18 @@ func (b *heldBody) fill(r *http.Request, goesOn func() bool) error {
 func (b *heldBody) reserve(n int64) bool {
 	b.hold.mu.Lock()
 	defer b.hold.mu.Unlock()
+	isRegional := isRegionalSwitchKey(b.key)
+	_, _, maxBodies := switchClientLimits(b.key)
 	c := b.hold.clientLocked(b.key)
-	if b.hold.bytes+n > switchHoldMaxBodies || c.bytes+n > switchClientMaxBodies {
+	if b.hold.bytes+n > switchHoldMaxBodies ||
+		(isRegional && b.hold.regionalBytes+n > switchRegionalMaxBodies) ||
+		c.bytes+n > maxBodies {
 		return false
 	}
 	b.hold.bytes += n
+	if isRegional {
+		b.hold.regionalBytes += n
+	}
 	c.bytes += n
 	b.mu.Lock()
 	b.reserved += n
@@ -502,6 +570,9 @@ func (b *heldBody) release() {
 	if n > 0 {
 		b.hold.mu.Lock()
 		b.hold.bytes -= n
+		if isRegionalSwitchKey(b.key) {
+			b.hold.regionalBytes -= n
+		}
 		b.hold.clientLocked(b.key).bytes -= n
 		b.hold.dropLocked(b.key)
 		b.hold.mu.Unlock()
@@ -581,8 +652,8 @@ func (s *Server) anthropicRoute(r *http.Request) bool {
 // forwardToPeer sends a request that this gateway never began to process to
 // the new primary, and streams the answer back. w is the plain writer: the
 // peer has already applied this gateway's response rules.
-func (s *Server) forwardToPeer(w http.ResponseWriter, r *http.Request) {
-	defer s.leaveForward(s.switchClientKey(r))
+func (s *Server) forwardToPeer(w http.ResponseWriter, r *http.Request, clientKey string) {
+	defer s.leaveForward(clientKey)
 	peer := s.replicationFence.hooks.Peer
 	clientIP := s.clientIP(r)
 	body := &clientBody{ReadCloser: r.Body}
@@ -598,6 +669,7 @@ func (s *Server) forwardToPeer(w http.ResponseWriter, r *http.Request) {
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = pr.In.Host
 			pr.Out.Header.Del("X-Real-IP")
+			pr.Out.Header.Del(malibuIngressHeader)
 			pr.Out.Header.Del("Expect")
 			pr.Out.Header.Set(PeerClientIPHeader, clientIP)
 		},
@@ -803,6 +875,7 @@ func (s *Server) PeerForwardHandler(buyers http.Handler, open func() bool) http.
 			return
 		}
 		r.Header.Del(PeerClientIPHeader)
+		r.Header.Del(malibuIngressHeader)
 		r.Header.Set("X-Real-IP", clientIP)
 		r.Header.Set("X-Forwarded-For", clientIP)
 		r.Header.Set("X-Forwarded-Proto", "https")

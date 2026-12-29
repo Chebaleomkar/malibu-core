@@ -153,6 +153,11 @@ type Server struct {
 	// background identity sync finishes.
 	identitySyncDoneForTest func(accountID string)
 	publicStatsLimits       *publicStatsRateLimiter
+	regionalStatsLimits     *publicStatsRateLimiter
+	regionalKeylessLimits   *publicStatsRateLimiter
+	regionalNegCache        *regionalNegativeKeyCache
+	regionalPosCache        *regionalPositiveKeyCache
+	regionalKeyLookupSem    chan struct{}
 	modelStats              *modelStatsAggregator
 	plansCatalogMu          sync.RWMutex
 	plansCatalogPayload     []byte
@@ -543,6 +548,11 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		devicePollCodeLimits:     newRequestRateLimiter(),
 		deviceAuthFailures:       newDeviceFailureLimiter(),
 		publicStatsLimits:        newPublicStatsRateLimiter(),
+		regionalStatsLimits:      newPublicStatsRateLimiter(),
+		regionalKeylessLimits:    newPublicStatsRateLimiter(),
+		regionalNegCache:         newRegionalNegativeKeyCache(),
+		regionalPosCache:         newRegionalPositiveKeyCache(),
+		regionalKeyLookupSem:     make(chan struct{}, regionalKeyLookupMaxInFlight),
 		modelStats:               newModelStatsAggregator(),
 		idlessDedupe:             newIdlessDedupeIndex(),
 		journal:                  discardSettlementJournal{},
@@ -964,14 +974,14 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			defer func() { releaseHeldBody(held) }()
 		}
 		for fenced {
-			answer := s.awaitSwitch(w, r)
+			answer, switchKey := s.awaitSwitch(w, r)
 			held = heldBodyOf(r)
 			switch answer {
 			case switchServe:
 				scrubbed.bodyRead = held != nil && held.rest == nil
 				leaveFence, fenced = s.enterReplicationFence(r)
 			case switchForward:
-				s.forwardToPeer(direct, r)
+				s.forwardToPeer(direct, r, switchKey)
 				return
 			case switchGone:
 				return
@@ -1330,14 +1340,12 @@ func (s *Server) writeStalePublicModels(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start time.Time) {
-	if s.publicStatsLimits != nil {
-		ip := s.clientIP(r)
-		if ip == "" {
-			ip = "unknown"
-		}
-		decision := s.publicStatsLimits.allow(ip+"|/v1/models", start)
+	if s.publicStatsLimits != nil || s.regionalKeylessLimits != nil {
+		// handleModels routes all credentialed requests through authenticateAny,
+		// so servePublicModels only serves keyless requests.
+		decision := s.publicReadRateDecision(r, "/v1/models", "", start)
 		if !decision.Admitted {
-			w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+			w.Header().Set("Retry-After", strconv.Itoa(max(1, decision.RetryAfterSeconds)))
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "rate_limited", "Too many models discovery requests")
 			return
 		}
