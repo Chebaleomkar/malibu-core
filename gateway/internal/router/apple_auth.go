@@ -148,6 +148,14 @@ func (s *Server) handleAppleExchange(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	holdEmail := ""
+	if identity.EmailVerified {
+		holdEmail = identity.Email
+	}
+	if _, err := s.applySignInHold(ctx, res.Account.AccountID, appleProviderName, identity.Sub, holdEmail); err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "account_create_failed", "Could not complete Apple sign-in")
+		return
+	}
 	_ = s.store.InsertAuditEvent(ctx, storage.AuditEvent{
 		EventID: mustID("audit"), RequestID: requestID(r), AccountID: res.Account.AccountID, Actor: res.Account.AccountID,
 		Type: "api_key_minted_via_apple",

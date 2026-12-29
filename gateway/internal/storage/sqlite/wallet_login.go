@@ -449,7 +449,10 @@ const walletStripeDisputeRevokedExists = `EXISTS (
 			    AND r.payload_json LIKE '%"stripe_dispute%'
 		  )`
 
+// An account under a sign-in hold gets no free tier until the hold ends (its
+// row is removed then).
 const walletFreeTierUpgradePredicate = walletOnlyAccountPredicate + `
+		  AND NOT EXISTS (SELECT 1 FROM sign_in_hold_accounts h WHERE h.account_id = accounts.account_id)
 		  AND NOT ` + walletStripeDisputeRevokedExists
 
 func insertAuditEventTx(ctx context.Context, tx *immediateTx, event storage.AuditEvent) error {

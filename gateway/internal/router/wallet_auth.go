@@ -226,6 +226,11 @@ func (s *Server) handleWalletAuthVerify(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if _, err := s.applySignInHold(r.Context(), res.Account.AccountID, chain, canonicalAddress, ""); err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "wallet_login_failed", "Could not complete wallet sign-in")
+		return
+	}
+
 	_ = s.store.InsertAuditEvent(r.Context(), storage.AuditEvent{
 		EventID:   mustID("audit"),
 		RequestID: requestID(r),

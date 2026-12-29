@@ -67,7 +67,14 @@ func (s *Server) proxyPromoRequest(w http.ResponseWriter, r *http.Request, metho
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many promo requests")
 		return
 	}
-	if !s.verifiedSignInGate(r.Context(), w, validation.AccountID, writePromoSignInRequired) {
+	// Listing claims stays open during a sign-in hold; using a code does not.
+	gate := s.promoGate
+	if method == http.MethodGet {
+		gate = func(ctx context.Context, w http.ResponseWriter, accountID string) bool {
+			return s.verifiedSignInGate(ctx, w, accountID, writePromoSignInRequired)
+		}
+	}
+	if !gate(r.Context(), w, validation.AccountID) {
 		return
 	}
 	s.forwardPromoUpstream(w, r, method, upstreamPath, validation.AccountID, readBody)

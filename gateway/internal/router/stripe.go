@@ -112,8 +112,7 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var peek struct {
-		PromoCode string `json:"promo_code"`
-		Plan      string `json:"plan"`
+		Plan string `json:"plan"`
 	}
 	_ = json.Unmarshal(raw, &peek)
 	// A payment for an Unlimited period needs a recoverable sign-in, like
@@ -121,7 +120,7 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 	if peek.Plan != "" && !s.unlimitedSignInGate(r.Context(), w, validation.AccountID) {
 		return
 	}
-	if strings.TrimSpace(peek.PromoCode) != "" {
+	if bodyHasPromoCode(raw) {
 		setNoStoreHeaders(w.Header())
 		now := s.now()
 		limiter := s.programRateLimiter()
@@ -139,7 +138,7 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many promo requests")
 			return
 		}
-		if !s.verifiedSignInGate(r.Context(), w, validation.AccountID, writePromoSignInRequired) {
+		if !s.promoGate(r.Context(), w, validation.AccountID) {
 			return
 		}
 	}

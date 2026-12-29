@@ -132,6 +132,9 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	var extraHeaders map[string]string
 	if route == "unlimited/checkout" {
+		if bodyHasPromoCode(body) && !s.promoGate(r.Context(), w, validation.AccountID) {
+			return
+		}
 		if email := s.unlimitedBuyerEmail(r.Context(), validation.AccountID); email != "" {
 			extraHeaders = map[string]string{plansBuyerEmailHeader: email}
 		}
@@ -170,6 +173,15 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 		end--
 	}
 	return s[:end]
+}
+
+// bodyHasPromoCode reports a JSON body that names a promo code.
+func bodyHasPromoCode(body []byte) bool {
+	var req struct {
+		PromoCode string `json:"promo_code"`
+	}
+	_ = json.Unmarshal(body, &req)
+	return strings.TrimSpace(req.PromoCode) != ""
 }
 
 // subscribesUnlimited reports a subscribe body for the Unlimited tier,

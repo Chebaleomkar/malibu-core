@@ -72,6 +72,9 @@ func (s *Store) ensureAccountDeletionTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, accountDeletionDDL); err != nil {
 		return err
 	}
+	if _, err := s.db.ExecContext(ctx, selfDeletionDDL); err != nil {
+		return err
+	}
 	if _, err := s.db.ExecContext(ctx, `
 		CREATE INDEX IF NOT EXISTS idx_audit_events_account ON audit_events(account_id);
 		CREATE INDEX IF NOT EXISTS idx_audit_events_seller_wallet_bound ON audit_events(event_id) WHERE event_type = 'seller_payout_wallet_bound';
@@ -127,7 +130,7 @@ func (s *Store) FindAccountsForDeletion(ctx context.Context, query string, walle
 		if c.Account, err = s.LookupAccount(ctx, id); err != nil {
 			return nil, err
 		}
-		if c.SignIns, err = s.listAccountIdentities(ctx, id); err != nil {
+		if c.SignIns, err = s.ListAccountIdentities(ctx, id); err != nil {
 			return nil, err
 		}
 		if c.Deletion, err = s.LookupAccountDeletion(ctx, id); err != nil {
@@ -185,8 +188,8 @@ func scanIDs(rows *sql.Rows) ([]string, error) {
 	return out, rows.Err()
 }
 
-// listAccountIdentities returns every sign-in of the account.
-func (s *Store) listAccountIdentities(ctx context.Context, accountID string) ([]storage.AccountIdentity, error) {
+// ListAccountIdentities returns every sign-in of the account.
+func (s *Store) ListAccountIdentities(ctx context.Context, accountID string) ([]storage.AccountIdentity, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT account_id, provider, provider_user_id, email, created_at
 		FROM account_identities WHERE account_id = ? ORDER BY provider, provider_user_id`, accountID)
@@ -242,6 +245,13 @@ func (s *Store) BeginAccountDeletion(ctx context.Context, req storage.AccountDel
 	if started {
 		return storage.ErrAccountDeletionStarted
 	}
+	actor := "operator"
+	if req.TicketHash != "" {
+		actor = req.AccountID
+		if err := spendDeletionTicketTx(ctx, tx, req.TicketHash, req.AccountID, now); err != nil {
+			return err
+		}
+	}
 	id, at := req.AccountID, encodeTime(now)
 	statements := []accountStatement{
 		// Chats written while signed out are known by the owner's address only.
@@ -263,12 +273,20 @@ func (s *Store) BeginAccountDeletion(ctx context.Context, req storage.AccountDel
 		{`UPDATE account_identities SET email = '',
 			provider_user_id = CASE WHEN provider = 'instant_email' THEN 'deleted:' || rowid ELSE provider_user_id END
 			WHERE account_id = ?`, []any{id}},
+		{`DELETE FROM account_deletion_tickets WHERE account_id = ?`, []any{id}},
+		{`DELETE FROM sign_in_hold_accounts WHERE account_id = ?`, []any{id}},
+	}
+	for _, hash := range req.SignInHashes {
+		statements = append(statements, accountStatement{`
+			INSERT INTO deleted_sign_in_holds(sign_in_hash, held_at, expires_at) VALUES(?, ?, ?)
+			ON CONFLICT(sign_in_hash) DO UPDATE SET held_at = excluded.held_at, expires_at = excluded.expires_at`,
+			[]any{hash, now.Unix(), now.Add(storage.SignInHoldPeriod).Unix()}})
 	}
 	if err := execAll(ctx, tx, statements); err != nil {
 		return fmt.Errorf("begin account deletion: %w", err)
 	}
 	if err := insertAuditEventTx(ctx, tx, storage.AuditEvent{
-		EventID: req.AuditEventID, RequestID: req.RequestID, AccountID: id, Actor: "operator",
+		EventID: req.AuditEventID, RequestID: req.RequestID, AccountID: id, Actor: actor,
 		Type: "account_deletion_requested", Payload: string(payload), CreatedAt: now,
 	}); err != nil {
 		return err

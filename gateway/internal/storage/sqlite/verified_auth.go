@@ -2,7 +2,6 @@ package sqlite
 
 import (
 	"context"
-	"crypto/hmac"
 	"database/sql"
 	"errors"
 	"strings"
@@ -473,53 +472,13 @@ func (s *Store) VerifyAndConsumeEmailAuthCode(ctx context.Context, req EmailOTPV
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	var storedEmail, storedCanonical, expiresAt, consumedAt string
-	var storedHash []byte
-	var attempts, maxAttempts int
-	err = tx.QueryRowContext(ctx, `
-		SELECT canonical_email, email, code_hash, attempts, max_attempts, expires_at, consumed_at
-		FROM email_auth_codes
-		WHERE code_id = ?`, req.CodeID,
-	).Scan(&storedCanonical, &storedEmail, &storedHash, &attempts, &maxAttempts, &expiresAt, &consumedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return VerifiedAccountResult{}, storage.ErrEmailCodeInvalid
-	}
+	storedEmail, err := consumeEmailCodeTx(ctx, tx, req.CodeID, req.CanonicalEmail, req.CodeHash, now)
 	if err != nil {
-		return VerifiedAccountResult{}, err
-	}
-	if storedCanonical != req.CanonicalEmail || consumedAt != "" {
-		return VerifiedAccountResult{}, storage.ErrEmailCodeInvalid
-	}
-	exp := decodeTime(expiresAt)
-	if exp.IsZero() || !exp.After(now) {
-		return VerifiedAccountResult{}, storage.ErrEmailCodeExpired
-	}
-	if attempts >= maxAttempts {
-		return VerifiedAccountResult{}, storage.ErrEmailCodeLocked
-	}
-	if !hmac.Equal(storedHash, req.CodeHash) {
-		nextAttempts := attempts + 1
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE email_auth_codes SET attempts = ? WHERE code_id = ?`, nextAttempts, req.CodeID); err != nil {
-			return VerifiedAccountResult{}, err
-		}
-		if err := tx.Commit(); err != nil {
-			return VerifiedAccountResult{}, err
-		}
-		if nextAttempts >= maxAttempts {
-			return VerifiedAccountResult{}, storage.ErrEmailCodeLocked
-		}
-		return VerifiedAccountResult{}, storage.ErrEmailCodeInvalid
-	}
-	// Mark consumed before resolving the account so the code is strictly single-use.
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE email_auth_codes SET consumed_at = ? WHERE code_id = ? AND consumed_at = ''`,
-		encodeTime(now), req.CodeID); err != nil {
 		return VerifiedAccountResult{}, err
 	}
 	acctReq := req.AccountReq
 	acctReq.Provider = "email"
-	acctReq.ProviderUserID = storedCanonical
+	acctReq.ProviderUserID = req.CanonicalEmail
 	acctReq.Email = storedEmail
 	acctReq.LinkByEmail = true
 	acctReq.Now = now

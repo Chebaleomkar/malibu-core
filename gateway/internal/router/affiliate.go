@@ -117,6 +117,10 @@ func (s *Server) handleAffiliateProxy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if route == "attribute" && s.signInHeld(r.Context(), validation.AccountID) {
+		writeError(w, http.StatusForbidden, "permission_error", "promo_sign_in_held", "Referral credit is not available for 30 days after an account with this sign-in was deleted")
+		return
+	}
 	rawQuery := ""
 	maxResultBytes := int64(stakeProxyMaxResult)
 	if strings.HasPrefix(route, "program/") {
@@ -422,6 +426,9 @@ func (s *Server) attributeReferralBestEffort(ctx context.Context, accountID, ref
 	refCode = strings.TrimSpace(refCode)
 	if accountID == "" || refCode == "" || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
 		return false
+	}
+	if s.signInHeld(ctx, accountID) {
+		return true // terminal: no referral credit after a recent deletion
 	}
 	payload, err := json.Marshal(map[string]string{
 		"code":           refCode,

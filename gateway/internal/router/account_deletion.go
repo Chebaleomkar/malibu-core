@@ -20,9 +20,9 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
-// SPEC-006 §5.16 permanent account deletion. An owner asks by email and an
-// operator, who has checked that the account is theirs, deletes it here; there
-// is no buyer route. The account is shut at once, the coordinator closes the
+// SPEC-006 §5.16 permanent account deletion. The owner deletes the account
+// (account_deletion_self.go), or asks by email and an operator, who has checked
+// that the account is theirs, deletes it here. The account is shut at once, the coordinator closes the
 // billing side (SPEC-005 §2.1i), then the personal data is erased. A
 // background worker finishes whatever a failure, Stripe or an open card dispute
 // left over.
@@ -49,6 +49,7 @@ var (
 
 type accountDeletionStore interface {
 	FindAccountsForDeletion(ctx context.Context, query string, wallets []string, limit int) ([]storage.DeletionCandidate, error)
+	ListAccountIdentities(ctx context.Context, accountID string) ([]storage.AccountIdentity, error)
 	LookupAccountDeletion(ctx context.Context, accountID string) (*storage.AccountDeletionState, error)
 	BeginAccountDeletion(ctx context.Context, req storage.AccountDeletionRequest) error
 	RecordAccountDeletionWaiver(ctx context.Context, accountID, waivedAmount, requestID, auditEventID string, now time.Time) error
@@ -335,8 +336,13 @@ func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, st
 		writeError(w, http.StatusConflict, "invalid_request_error", "account_deletion_blocked", "This account cannot be deleted yet: "+strings.Join(preview.Blockers, ", "))
 		return false, ""
 	}
+	identities, err := store.ListAccountIdentities(r.Context(), accountID)
+	if err != nil {
+		writeDeletionUnavailable(w)
+		return false, ""
+	}
 	err = store.BeginAccountDeletion(r.Context(), storage.AccountDeletionRequest{
-		AccountID: accountID, Note: note, WaivedEarnings: waived, WalletSeller: walletSeller, RequestID: requestID(r), AuditEventID: mustID("audit"), Now: s.now(),
+		AccountID: accountID, Note: note, WaivedEarnings: waived, WalletSeller: walletSeller, SignInHashes: s.signInHashes(identities), RequestID: requestID(r), AuditEventID: mustID("audit"), Now: s.now(),
 	})
 	if err != nil && !errors.Is(err, storage.ErrAccountDeletionStarted) {
 		slog.Error("account deletion could not start", "request_id", requestID(r), "error", err)
@@ -622,7 +628,8 @@ func (s *Server) purgeStickyRouting(ctx context.Context, accountID string) error
 	return nil
 }
 
-// RunAccountDeletionWorker finishes started deletions until ctx ends.
+// RunAccountDeletionWorker finishes started deletions and ends sign-in holds
+// until ctx ends.
 func (s *Server) RunAccountDeletionWorker(ctx context.Context, interval time.Duration) {
 	store, ok := s.store.(accountDeletionStore)
 	if !ok {
@@ -631,12 +638,28 @@ func (s *Server) RunAccountDeletionWorker(ctx context.Context, interval time.Dur
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
+		s.expireSignInHolds(ctx)
 		s.workAccountDeletions(ctx, store)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+func (s *Server) expireSignInHolds(ctx context.Context) {
+	store, ok := s.store.(signInHoldStore)
+	if !ok {
+		return
+	}
+	leave, ok := s.EnterBackgroundWriter()
+	if !ok {
+		return
+	}
+	defer leave()
+	if err := store.ExpireSignInHolds(ctx, s.now()); err != nil && ctx.Err() == nil {
+		slog.Warn("sign-in hold expiry failed", "error", err)
 	}
 }
 
