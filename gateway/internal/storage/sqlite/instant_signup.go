@@ -212,7 +212,11 @@ func (s *Store) checkIssuanceCapsTx(ctx context.Context, tx *immediateTx, window
 		if c.Key == "" {
 			return errors.New("signup issuance: reservation key is empty")
 		}
-		n, err := s.issuanceCountTx(ctx, tx, c.Surface, c.Key, windowStart)
+		since := windowStart
+		if !c.Since.IsZero() {
+			since = encodeTime(c.Since.UTC())
+		}
+		n, err := s.issuanceCountTx(ctx, tx, c.Surface, c.Key, since)
 		if err != nil {
 			return err
 		}

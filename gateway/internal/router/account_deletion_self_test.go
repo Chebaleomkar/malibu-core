@@ -496,15 +496,24 @@ func TestSelfDeletionAnswersForAStartedDeletion(t *testing.T) {
 	if code, out := e.deleteSelf(t, spent); code != http.StatusOK || out["status"] != "in_progress" {
 		t.Fatalf("spent ticket: %d %v", code, out)
 	}
+	rename := func(from, to string) {
+		t.Helper()
+		if _, err := e.db.Exec(`ALTER TABLE ` + from + ` RENAME TO ` + to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename("account_deletions", "hidden_deletions")
+	if code, out := e.deleteSelf(t, spent); code != http.StatusServiceUnavailable || errCode(out) != "account_deletion_unknown" {
+		t.Fatalf("spent ticket, unreadable state: %d %v", code, out)
+	}
+	rename("hidden_deletions", "account_deletions")
 	if _, err := e.db.Exec(`UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE account_id = ?`, fixedNow().Format(time.RFC3339), deletionTestAccount); err != nil {
 		t.Fatal(err)
 	}
 	if code, out := e.deleteSelf(t, spent); code != http.StatusForbidden || errCode(out) != "account_deleted" {
 		t.Fatalf("revoked key: %d %v", code, out)
 	}
-	if _, err := e.db.Exec(`ALTER TABLE account_deletions RENAME TO hidden_deletions`); err != nil {
-		t.Fatal(err)
-	}
+	rename("account_deletions", "hidden_deletions")
 	if code, out := e.deleteSelf(t, spent); code != http.StatusServiceUnavailable || errCode(out) != "account_deletion_unknown" {
 		t.Fatalf("unreadable state: %d %v", code, out)
 	}
@@ -610,4 +619,28 @@ func goneAccount(t *testing.T, store *sqlite.Store, id string) string {
 		t.Fatal(err)
 	}
 	return id
+}
+
+// A stolen key gets few codes a day, however patient it is.
+func TestDeletionCodesPerDay(t *testing.T) {
+	e := newDeletionEnv(t)
+	cfg, at := e.cfg, fixedNow()
+	cfg.Auth.EmailOTPAuthEnabled = true
+	srv := New(cfg, e.store, nil, WithNow(func() time.Time { return at }), WithHTTPClient(e.client), WithEmailAuthSender(&captureSender{}))
+	t.Cleanup(srv.StopBackgroundLoops)
+	e.h = srv.Handler()
+	e.addAccount(t, "acct_mail", "email", "person@gmail.com", "person@gmail.com")
+	e.key, _ = issueKey(t, e.store, e.cfg, "acct_mail")
+	for i, want := range []int{200, 200, 200, 429, 200, 200, 429} {
+		if i == 4 || i == 6 {
+			at = at.Add(2 * time.Hour)
+		}
+		if code, out := e.post(t, accountDeletionEmailStartPath, `{}`); code != want {
+			t.Fatalf("code %d: %d %v, want %d", i+1, code, out, want)
+		}
+	}
+	at = fixedNow().Add(25 * time.Hour)
+	if code, out := e.post(t, accountDeletionEmailStartPath, `{}`); code != http.StatusOK {
+		t.Fatalf("the next day: %d %v", code, out)
+	}
 }

@@ -190,6 +190,7 @@ const (
 	SignupSurfaceEmailOTPStartSubnet = "email_otp_start_subnet"
 	SignupSurfaceEmailOTPStartEmail  = "email_otp_start_email"
 	SignupSurfaceDeletionCodeAccount = "deletion_code_account"
+	SignupSurfaceDeletionCodeDaily   = "deletion_code_daily"
 	SignupSurfaceEmailOTPStartGlobal = "email_otp_start_global"
 	SignupSurfaceEmailOTPVerifyIP    = "email_otp_verify_ip"
 	SignupSurfaceAppleExchangeIP     = "apple_exchange_ip"
@@ -246,6 +247,8 @@ type IssuanceCap struct {
 	Surface string
 	Key     string
 	Limit   int
+	// Since, when set, starts this bucket's own window.
+	Since time.Time
 }
 
 // InstantSignupReservation carries every cap POST /v1/signup/instant checks.

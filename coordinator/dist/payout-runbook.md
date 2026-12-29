@@ -547,6 +547,21 @@ because of a payment.
 is in dispute. New card top-ups of that account are refused; look at its recent
 use.
 
+**`late_payment_unreturned`.** A payment reached an account after it was closed
+for good and is still here a day later. The event repeats once a day until the
+refund is recorded. By `reason`:
+- `refund_failed`: the refund is tried again every day. Look up the payment at
+  Stripe for the cause, such as too little balance there.
+- `settled_debt`: part of it paid an amount the account owed. Refund the rest at
+  Stripe by hand.
+- `refund_not_recorded`: Stripe has refunded it. Send its `charge.refunded` event
+  again.
+- `disputed`: answer the dispute at Stripe.
+
+**`stripe_refund_failed`.** Stripe could not deliver a refund, for example because
+the card or wallet is closed. The ledger already counts it as refunded. Arrange
+another way with the customer.
+
 **`stripe_outcome_pending`** as `last_error_code` of an auto-recharge: Stripe gave no
 clear answer to an earlier charge, and the account is not charged until its outcome
 is known. It ends by itself, at the latest about a day after the charge was sent.

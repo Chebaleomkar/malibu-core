@@ -1,6 +1,7 @@
 package prepaid
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/rs/zerolog"
 )
 
 func postPeriodCheckout(svc *Service, account, body string) *httptest.ResponseRecorder {
@@ -294,5 +296,93 @@ func TestPaymentToAClosedAccountIsRefunded(t *testing.T) {
 	// A late second event of the refunded payment does nothing more.
 	if code := send("evt_late_2", "acct_c", "pi_late"); code != http.StatusOK || len(fake.refunds) != 1 {
 		t.Fatalf("after the refund: %d %v", code, fake.refunds)
+	}
+}
+
+// Payments that no webhook gave back: the daily sweep tries again, and names
+// to staff what it cannot return.
+func TestLatePaymentsAreRetriedAndReported(t *testing.T) {
+	store, db := openTestBillingStoreDB(t)
+	svc, fake, now := newUnlimitedTestServiceOn(t, store)
+	var logs bytes.Buffer
+	svc.cfg.Logger = zerolog.New(&logs)
+	ctx := context.Background()
+	intent := func(evt, account, pi, source string) int {
+		return postStripeEvent(t, svc, *now, evt, "payment_intent.succeeded", map[string]any{"id": pi, "customer": "cus_" + account, "currency": "usd", "amount_received": 2900,
+			"metadata": map[string]any{"account_id": account, "source": source, "product": stripeTopUpProduct}}).Code
+	}
+	refunded := func(evt, pi string) {
+		t.Helper()
+		if rec := postStripeEvent(t, svc, *now, evt, "charge.refunded", map[string]any{"payment_intent": pi, "currency": "usd", "amount_refunded": 2900}); rec.Code != http.StatusOK {
+			t.Fatalf("refund event: %d %s", rec.Code, rec.Body)
+		}
+	}
+	sweep := func() string {
+		logs.Reset()
+		svc.sweepLatePayments(ctx)
+		return logs.String()
+	}
+	for _, account := range []string{"acct_c", "acct_debt"} {
+		if _, err := store.BindStripeCustomer(ctx, account, "cus_"+account, *now); err != nil {
+			t.Fatal(err)
+		}
+		if rec := freezeCall(svc, http.MethodPost, "account-closure", account, ""); rec.Code != http.StatusOK {
+			t.Fatalf("close: %d %s", rec.Code, rec.Body)
+		}
+	}
+
+	// An auto-recharge has no checkout event.
+	if code := intent("evt_1", "acct_c", "pi_auto", "auto_recharge"); code != http.StatusOK || len(fake.refunds) != 1 {
+		t.Fatalf("auto-recharge: %d %v", code, fake.refunds)
+	}
+	if fake.refundForm.Get("metadata[malibu_product]") != stripeTopUpProduct || fake.refundForm.Get("metadata[reason]") != "account_closed" {
+		t.Fatalf("refund label: %v", fake.refundForm)
+	}
+	refunded("evt_1r", "pi_auto")
+
+	// One already refunded at Stripe, or that settled a debt, ends the event.
+	fake.refuseRefund = "charge_already_refunded"
+	if code := intent("evt_2", "acct_c", "pi_done", "checkout"); code != http.StatusOK {
+		t.Fatalf("already refunded: %d", code)
+	}
+	fake.refuseRefund = ""
+	if _, err := db.Exec(`UPDATE prepaid_stripe_customers SET clawback_owed_credits = 1000000 WHERE account_id = 'acct_debt'`); err != nil {
+		t.Fatal(err)
+	}
+	if code := intent("evt_3", "acct_debt", "pi_debt", "checkout"); code != http.StatusOK || len(fake.refunds) != 1 {
+		t.Fatalf("a payment that settled a debt: %d %v", code, fake.refunds)
+	}
+	// Stripe gives up on this one.
+	fake.failRefunds = 1
+	if code := intent("evt_4", "acct_c", "pi_stuck", "checkout"); code != http.StatusServiceUnavailable {
+		t.Fatalf("failed refund: %d", code)
+	}
+
+	if got := sweep(); strings.Contains(got, "late_payment_unreturned") {
+		t.Fatalf("reported on the first day: %s", got)
+	}
+	if len(fake.refunds) != 3 || fake.refunds[2] != "pi_stuck" {
+		t.Fatalf("the sweep must refund again: %v", fake.refunds)
+	}
+	refunded("evt_4r", "pi_stuck")
+	if sweep(); len(fake.refunds) != 3 {
+		t.Fatalf("a second sweep on the same day: %v", fake.refunds)
+	}
+
+	*now = now.Add(25 * time.Hour)
+	fake.refuseRefund = "charge_already_refunded"
+	got := sweep()
+	for pi, reason := range map[string]string{"pi_done": "refund_not_recorded", "pi_debt": "settled_debt"} {
+		if !strings.Contains(got, `"payment_intent_id":"`+pi+`","reason":"`+reason+`"`) {
+			t.Errorf("%s not reported as %s: %s", pi, reason, got)
+		}
+	}
+	if strings.Contains(got, "pi_stuck") || strings.Contains(got, "pi_auto") || strings.Contains(got, "acct_") {
+		t.Errorf("reported a finished payment or an account: %s", got)
+	}
+
+	logs.Reset()
+	if rec := postStripeEvent(t, svc, *now, "evt_f", "refund.failed", map[string]any{"id": "re_9", "payment_intent": "pi_stuck", "failure_reason": "expired_or_canceled_card"}); rec.Code != http.StatusOK || !strings.Contains(logs.String(), "stripe_refund_failed") {
+		t.Fatalf("failed refund: %d %s", rec.Code, logs.String())
 	}
 }

@@ -437,7 +437,7 @@ func (s *Store) CreditStripeDeposit(ctx context.Context, in StripeDepositInput, 
 	var res StripeDepositResult
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		// A closure that committed while this waited is the earlier of the two:
-		// LateStripePayment compares the times.
+		// LateStripePayments compares the times.
 		if closedAt, closed, err := accountClosedAtQ(ctx, conn, in.AccountID); err != nil {
 			return err
 		} else if closed && now.Before(closedAt) {
@@ -687,36 +687,51 @@ UPDATE prepaid_stripe_auto_recharge
 
 // LateStripePayment is a payment credited after its account was closed.
 type LateStripePayment struct {
-	Late bool
+	PaymentIntentID string
+	CreditedAt      time.Time
 	// DebtCredits is the part that settled an amount the account owed.
 	DebtCredits int64
 }
 
-// LateStripePaymentFor reports whether a credited payment came in after its
-// account was closed and is not refunded yet. One credited before the closure
-// is never late: the owner saw it, and may have spent it.
-func (s *Store) LateStripePaymentFor(ctx context.Context, paymentIntentID string) (LateStripePayment, error) {
-	var accountID, created string
-	var credited, refunded, debt int64
-	err := s.db.QueryRowContext(ctx, `
-SELECT account_id, created_at_utc, credited_credits, refunded_credits, clawback_offset_credits
-  FROM prepaid_stripe_payments WHERE payment_intent_id = ?`, strings.TrimSpace(paymentIntentID)).
-		Scan(&accountID, &created, &credited, &refunded, &debt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return LateStripePayment{}, nil
+// LateStripePayments returns the payments of closed accounts that were credited
+// after the closure and are not given back yet, oldest first. paymentIntentID
+// limits it to one payment; "" means all. One credited before the closure is
+// never late: the owner saw it, and may have spent it. One that only settled a
+// debt has nothing to give back, and disputed ones have their own review (§7.9).
+func (s *Store) LateStripePayments(ctx context.Context, paymentIntentID string) ([]LateStripePayment, error) {
+	where, args := "", []any{}
+	if paymentIntentID != "" {
+		where, args = " AND p.payment_intent_id = ?", []any{paymentIntentID}
 	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT p.payment_intent_id, p.created_at_utc, x.closed_at_utc, p.clawback_offset_credits
+  FROM account_closures x JOIN prepaid_stripe_payments p ON p.account_id = x.account_id
+ WHERE p.refunded_credits < p.credited_credits - p.clawback_offset_credits
+   AND NOT EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.account_id = p.account_id AND d.payment_intent_id = p.payment_intent_id)`+where+`
+ ORDER BY p.created_at_utc, p.payment_intent_id`, args...)
 	if err != nil {
-		return LateStripePayment{}, fmt.Errorf("prepaid stripe: late payment lookup: %w", err)
+		return nil, fmt.Errorf("prepaid stripe: late payments: %w", err)
 	}
-	closedAt, closed, err := accountClosedAtQ(ctx, s.db, accountID)
-	if err != nil || !closed || refunded >= credited {
-		return LateStripePayment{}, err
+	defer rows.Close()
+	var out []LateStripePayment
+	for rows.Next() {
+		var p LateStripePayment
+		var credited, closed string
+		if err := rows.Scan(&p.PaymentIntentID, &credited, &closed, &p.DebtCredits); err != nil {
+			return nil, fmt.Errorf("prepaid stripe: late payments: %w", err)
+		}
+		if p.CreditedAt, err = time.Parse(time.RFC3339Nano, credited); err != nil {
+			return nil, fmt.Errorf("prepaid stripe: late payment time: %w", err)
+		}
+		closedAt, err := time.Parse(time.RFC3339Nano, closed)
+		if err != nil {
+			return nil, fmt.Errorf("prepaid stripe: late payment time: %w", err)
+		}
+		if !p.CreditedAt.Before(closedAt) {
+			out = append(out, p)
+		}
 	}
-	createdAt, err := time.Parse(time.RFC3339Nano, created)
-	if err != nil {
-		return LateStripePayment{}, fmt.Errorf("prepaid stripe: late payment time: %w", err)
-	}
-	return LateStripePayment{Late: !createdAt.Before(closedAt), DebtCredits: debt}, nil
+	return out, rows.Err()
 }
 
 func saveStripePaymentMethodTx(ctx context.Context, conn *sql.Conn, accountID, pmID, brand, last4, stamp string) error {

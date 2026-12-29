@@ -46,6 +46,8 @@ const (
 	// deletionCodesPerHour is below the sign-in limit of an address, so that a
 	// stolen key cannot use up the owner's sign-in codes.
 	deletionCodesPerHour = 3
+	// deletionCodesPerDay keeps a stolen key from guessing codes for weeks.
+	deletionCodesPerDay = 5
 
 	// deletionBlockerNoSignIn: nothing but an API key ties the owner to the
 	// account, so support has to check the request.
@@ -674,7 +676,8 @@ func (s *Server) handleDeletionEmailStart(w http.ResponseWriter, r *http.Request
 		CodeID: codeID, CanonicalEmail: address, Email: email, CodeHash: s.emailOTPCodeHash(codeID, address, code),
 		ClientIP: signupIPKey(s.clientIP(r)), MaxAttempts: emailAuthMaxAttempts, CreatedAt: now, ExpiresAt: now.Add(emailAuthCodeTTL),
 	}, now.Add(-time.Hour), append(s.emailCodeStartCaps(s.clientIP(r), storage.CanonicalEmail(email)),
-		storage.IssuanceCap{Surface: storage.SignupSurfaceDeletionCodeAccount, Key: accountID, Limit: deletionCodesPerHour}))
+		storage.IssuanceCap{Surface: storage.SignupSurfaceDeletionCodeAccount, Key: accountID, Limit: deletionCodesPerHour},
+		storage.IssuanceCap{Surface: storage.SignupSurfaceDeletionCodeDaily, Key: accountID, Limit: deletionCodesPerDay, Since: now.Add(-24 * time.Hour)}))
 	if errors.Is(err, storage.ErrRateLimit) {
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "email_auth_rate_limited", "Too many codes requested. Try again later.")
 		return
