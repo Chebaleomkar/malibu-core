@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.216 (2026-12-29, one-time wallet payment for Unlimited, renewal reminder email)
+**Version:** 0.9.217 (2026-12-29, scoped support email lookup route)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.217 (2026-12-29):** Adds `POST /admin/support/grants/lookup` behind the same dedicated `support.grant_token` bearer and `supportGrantLimits` limiter (`20/min`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `1 KiB` body cap, strict duplicate-key/case-sensitive JSON `{"email"}`, `2s` query timeout). Performs a single-query, snapshot-consistent exact case-insensitive match against `account_identities.email` via `readStore()` backed by the new idempotent partial expression index `idx_account_identities_lower_email` (`CREATE INDEX IF NOT EXISTS`). Returns `{"matches":[{"account_id","status","created_at","providers","unverified"}],"has_more":bool}` (up to 10 matches, sorting active and verified accounts before blocked and `instant_email`-only unverified matches). No Coordinator changes required.
 
 **Change log v0.9.216 (2026-12-29):** `POST /v1/balance/stripe/checkout` also accepts `{"plan":"unlimited","wallet":"alipay"|"wechat_pay","seats"?: number}` (SPEC-005 v0.6.103). It needs the same recoverable sign-in as every Unlimited purchase (`403 unlimited_sign_in_required`), answers `plan` and `seats` with the session, and relays `400 invalid_seats`, `409 plan_already_active`, `409 plan_sold_out`, `409 mode_unavailable`, `409 balance_owed` and `503 plan_sales_closed`. Adds the `unlimited_renewal_reminder` email: one message per balance-funded period within 3 days of its end, honouring the notification opt-out; `notifications.unlimited_renewal_reminder_disabled` turns it off.
 
