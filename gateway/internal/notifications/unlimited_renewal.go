@@ -15,7 +15,7 @@ import (
 
 // UnlimitedRenewURL opens the Unlimited card in Console, where the buyer pays
 // for the next period.
-const UnlimitedRenewURL = "https://malibu.tech/console/balance/?plan=unlimited"
+const UnlimitedRenewURL = "https://malibu.tech/console/balance/?plan=unlimited&payment=wallet"
 
 const unlimitedRenewalPoll = time.Hour
 
@@ -50,6 +50,7 @@ func NewUnlimitedRenewalReminderRunner(
 		name:     "unlimited-renewal-reminder",
 		template: storage.EmailTemplateUnlimitedRenewalReminder,
 		poll:     unlimitedRenewalPoll,
+		resend:   true,
 		fetch: func(ctx context.Context, afterID int64) ([]unlimitedMailTarget, error) {
 			periods, err := fetcher(ctx, afterID, unlimitedNudgeFetchLimit)
 			out := make([]unlimitedMailTarget, len(periods))

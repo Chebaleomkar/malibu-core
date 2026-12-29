@@ -2028,7 +2028,7 @@ func (s *Store) UnlimitedPlanCatalogEntry(ctx context.Context, now time.Time) (U
 	spec.SalesEnabled = cfg.SalesEnabled
 	spec.TrialEnabled = cfg.TrialEnabled
 	spec.AnnualEnabled = cfg.AnnualEnabled
-	spec.WalletEnabled = cfg.WalletEnabled && cfg.RevocationEnabled
+	spec.WalletEnabled = cfg.WalletOpen()
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -2156,7 +2156,7 @@ func (s *Store) SubscribeUnlimited(ctx context.Context, accountID, idempotencyKe
 func (s *Store) SubscribeUnlimitedAgents(ctx context.Context, accountID string, agents int, idempotencyKey string, now time.Time) (UnlimitedStatus, error) {
 	accountID = strings.TrimSpace(accountID)
 	idempotencyKey = strings.TrimSpace(idempotencyKey)
-	if accountID == "" || len(idempotencyKey) > maxPlanIdempotencyKeyLen || agents < 0 || agents > UnlimitedMaxAgents {
+	if accountID == "" || len(idempotencyKey) > maxPlanIdempotencyKeyLen || strings.HasPrefix(idempotencyKey, unlimitedPaymentKeyPrefix) || agents < 0 || agents > UnlimitedMaxAgents {
 		return UnlimitedStatus{}, ErrPlanInvalidInput
 	}
 	if now.IsZero() {
@@ -2339,7 +2339,7 @@ func (s *Store) QuoteUnlimitedPeriod(ctx context.Context, accountID string, agen
 		return 0, 0, ErrPlanInvalidInput
 	}
 	cfg := s.unlimitedPlanConfig()
-	if !cfg.WalletEnabled || !cfg.RevocationEnabled {
+	if !cfg.WalletOpen() {
 		return 0, 0, ErrUnlimitedWalletUnavailable
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -2360,9 +2360,12 @@ func (s *Store) QuoteUnlimitedPeriod(ctx context.Context, accountID string, agen
 	if err != nil {
 		return 0, 0, err
 	}
-	// The payment first settles a clawback, as CreditStripeDeposit does.
-	paid := bal.PaidCredits + price - bal.StripeClawbackOwed
-	if short := price - min(paid-consumed, paid-bal.SpentCredits-bal.HeldCredits); short > 0 {
+	// The payment first settles a clawback, as CreditStripeDeposit does. Only a
+	// Stripe payment settles one, so the balance cannot make up for a debt above
+	// the price: the account would stay blocked.
+	owed := bal.StripeClawbackOwed
+	paid := bal.PaidCredits + price - owed
+	if short := max(owed-price, price-min(paid-consumed, paid-bal.SpentCredits-bal.HeldCredits)); short > 0 {
 		return 0, 0, &UnlimitedPaymentShortError{ShortCredits: short}
 	}
 	return next.agents, price, nil

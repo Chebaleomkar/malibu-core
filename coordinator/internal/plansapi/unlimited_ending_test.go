@@ -16,7 +16,7 @@ import (
 func TestUnlimitedEndingPeriods(t *testing.T) {
 	store := openTestBillingStore(t)
 	cfg := config.DefaultUnlimitedPlanConfig()
-	cfg.SalesEnabled, cfg.WalletEnabled = true, true
+	cfg.SalesEnabled, cfg.WalletEnabled, cfg.RevocationEnabled = true, true, true
 	store.SetUnlimitedPlanConfig(cfg)
 	start := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	ctx := context.Background()

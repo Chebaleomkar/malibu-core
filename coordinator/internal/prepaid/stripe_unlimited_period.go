@@ -64,7 +64,7 @@ func (s *Service) quoteUnlimitedPeriod(ctx context.Context, w http.ResponseWrite
 		writeError(w, http.StatusConflict, "invalid_request_error", "mode_unavailable", "Paying for the Unlimited plan by Alipay or WeChat Pay is not available")
 	case errors.As(err, &short):
 		cents := (short.ShortCredits + 9_999) / 10_000
-		writeError(w, http.StatusConflict, "invalid_request_error", "balance_owed", fmt.Sprintf("This account owes $%d.%02d, which a payment settles first. Top up at least that amount, then buy the plan", cents/100, cents%100))
+		writeError(w, http.StatusConflict, "invalid_request_error", "balance_owed", fmt.Sprintf("This account owes $%d.%02d, which a payment settles first. Top up at least that amount by card, then buy the plan", cents/100, cents%100))
 	case errors.Is(err, billing.ErrPlanInvalidInput):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_seats", "seats must be between 1 and "+strconv.Itoa(billing.UnlimitedMaxAgents))
 	case errors.Is(err, billing.ErrUnlimitedNotRenewableYet):
@@ -114,8 +114,8 @@ func (s *Service) logUnlimitedPeriodKept(accountID, paymentIntentID, reason stri
 
 // warnNonUSDPeriod logs a paid Unlimited period in another currency: it is not
 // credited, so the buyer has paid for nothing.
-func (s *Service) warnNonUSDPeriod(metadata map[string]string, eventID, currency string, paid bool) {
-	if paid && metadata[stripePlanMetadataKey] != "" && !strings.EqualFold(currency, "usd") {
+func (s *Service) warnNonUSDPeriod(metadata map[string]string, eventID, currency string) {
+	if metadata[stripePlanMetadataKey] != "" && !strings.EqualFold(currency, "usd") {
 		s.cfg.Logger.Error().Str("event", "unlimited_period_wrong_currency").Str("severity", "ERROR").Str("event_id", eventID).Str("account_id", metadata["account_id"]).Str("currency", currency).Msg("paid unlimited period is not in USD and was not credited")
 	}
 }

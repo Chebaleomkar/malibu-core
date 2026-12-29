@@ -17,7 +17,7 @@ func TestRenderUnlimitedRenewalReminder(t *testing.T) {
 	}
 	for _, body := range []string{htmlBody, text} {
 		for _, want := range []string{"January 28, 2027, 09:30 UTC", "$58 once", UnlimitedRenewURL, "Alipay, WeChat Pay"} {
-			if !strings.Contains(body, want) {
+			if !strings.Contains(strings.ReplaceAll(body, "&amp;", "&"), want) {
 				t.Errorf("missing %q", want)
 			}
 		}
@@ -50,6 +50,12 @@ func TestUnlimitedRenewalReminderSendsOncePerPeriod(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
+	// An outage of the provider does not lose the reminder.
+	sender.err = ErrTransientSend
+	if res, err := runner.RunOnce(context.Background()); err != nil || res.Failed != 1 {
+		t.Fatalf("outage %+v err=%v", res, err)
+	}
+	sender.err = nil
 	if res, err := runner.RunOnce(context.Background()); err != nil || res.Sent != 1 || res.SkippedIneligible != 1 {
 		t.Fatalf("first pass %+v err=%v", res, err)
 	}

@@ -899,7 +899,6 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
 			return
 		}
-		s.warnNonUSDPeriod(obj.Metadata, event.ID, obj.Currency, obj.PaymentStatus == "paid")
 		if obj.PaymentStatus != "paid" || strings.ToLower(obj.Currency) != "usd" || obj.AmountTotal <= 0 || strings.TrimSpace(obj.PaymentIntent) == "" {
 			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
 			return
@@ -955,6 +954,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Malformed payment_intent object")
 			return
 		}
+		s.warnNonUSDPeriod(obj.Metadata, event.ID, obj.Currency)
 		if strings.ToLower(obj.Currency) != "usd" || obj.AmountReceived <= 0 || strings.TrimSpace(obj.ID) == "" {
 			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
 			return

@@ -93,6 +93,10 @@ type UnlimitedPlanConfig struct {
 	WalletEnabled bool `yaml:"wallet_enabled"`
 }
 
+// WalletOpen reports whether periods are offered for a wallet payment. It needs
+// revocation too: a refund could not end the period otherwise.
+func (c UnlimitedPlanConfig) WalletOpen() bool { return c.WalletEnabled && c.RevocationEnabled }
+
 // DefaultUnlimitedPlanConfig returns the default Unlimited Plan configuration
 // (all fields are configurable via unlimited_plan.*). Sales start disabled so
 // deploying the coordinator before the gateway and relay gates never exposes

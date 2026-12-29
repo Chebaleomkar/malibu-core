@@ -31,7 +31,7 @@ func (s *Store) ListUnlimitedEndingPeriods(ctx context.Context, within time.Dura
 		return nil, ErrPlanInvalidInput
 	}
 	out := []UnlimitedEndingPeriod{}
-	if cfg := s.unlimitedPlanConfig(); !cfg.SalesEnabled || !cfg.WalletEnabled {
+	if cfg := s.unlimitedPlanConfig(); !cfg.SalesEnabled || !cfg.WalletOpen() {
 		return out, nil
 	}
 	nowMs := now.UTC().UnixMilli()

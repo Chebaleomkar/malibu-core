@@ -52,6 +52,18 @@ func TestWalletPeriodQuoteCountsWhatTheAccountOwes(t *testing.T) {
 	if _, _, err := s.QuoteUnlimitedPeriod(ctx, "acct_o", 1, now); !errors.As(err, &short) || short.ShortCredits != 4_000_000 {
 		t.Fatalf("quote with debt: %v", err)
 	}
+	// Crypto on the balance does not settle a debt above the price.
+	_, err = s.db.Exec(`UPDATE prepaid_stripe_customers SET clawback_owed_credits = 40000000 WHERE account_id = 'acct_o'`)
+	ok(t, err)
+	_, err = s.db.Exec(`UPDATE prepaid_balances SET paid_credits = paid_credits + 50000000 WHERE account_id = 'acct_o'`)
+	ok(t, err)
+	if _, _, err := s.QuoteUnlimitedPeriod(ctx, "acct_o", 1, now); !errors.As(err, &short) || short.ShortCredits != 11_000_000 {
+		t.Fatalf("quote with a debt above the price: %v", err)
+	}
+	_, err = s.db.Exec(`UPDATE prepaid_stripe_customers SET clawback_owed_credits = 5000000 WHERE account_id = 'acct_o'`)
+	ok(t, err)
+	_, err = s.db.Exec(`UPDATE prepaid_balances SET paid_credits = paid_credits - 50000000 WHERE account_id = 'acct_o'`)
+	ok(t, err)
 	// Such a payment made anyway stays on the balance.
 	res, err := s.CreditStripeDeposit(ctx, walletDeposit("pi_1", "acct_o", UnlimitedPriceCredits, 1), now)
 	ok(t, err)
@@ -61,6 +73,16 @@ func TestWalletPeriodQuoteCountsWhatTheAccountOwes(t *testing.T) {
 	// Settled now: a new payment covers the period.
 	if seats, price, err := s.QuoteUnlimitedPeriod(ctx, "acct_o", 1, now); err != nil || seats != 1 || price != UnlimitedPriceCredits {
 		t.Fatalf("quote after settling: %d %d %v", seats, price, err)
+	}
+}
+
+// A buyer cannot take the key of a payment that is still to come.
+func TestWalletPeriodKeyIsReserved(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	_, err := s.CreditStripeDeposit(ctx, walletDeposit("pi_0", "acct_k", UnlimitedPriceCredits, 0), now)
+	ok(t, err)
+	if _, err := s.SubscribeUnlimitedAgents(ctx, "acct_k", 1, "stripe-period:pi_1", now); !errors.Is(err, ErrPlanInvalidInput) {
+		t.Fatalf("reserved key: %v", err)
 	}
 }
 
