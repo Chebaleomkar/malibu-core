@@ -161,6 +161,25 @@ func (s *Store) ClaimEmailNotification(ctx context.Context, accountID, template,
 	return n == 1, err
 }
 
+// ClaimEmailNotificationOnceSince is ClaimEmailNotification for an email that
+// goes out at most once per period: in the same statement it also reports false
+// when the account has any row of the template dayUTC on or after sinceDayUTC.
+func (s *Store) ClaimEmailNotificationOnceSince(ctx context.Context, accountID, template, dayUTC, sinceDayUTC string, now time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO email_notification_log(account_id, template, day_utc, status, created_at)
+		SELECT ?1, ?2, ?3, 'failed', ?4
+		 WHERE NOT EXISTS (
+		       SELECT 1 FROM email_notification_log
+		        WHERE account_id = ?1 AND template = ?2 AND day_utc >= ?5)
+		ON CONFLICT(account_id, template, day_utc) DO NOTHING`,
+		accountID, template, dayUTC, encodeTime(now.UTC()), sinceDayUTC)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 // FinishEmailNotification records the outcome of a claimed send. A sent
 // quota-refill email also advances the account's unengaged-send count (reset
 // first if the account used the API on or after its previous send day) in

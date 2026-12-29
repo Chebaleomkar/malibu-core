@@ -142,10 +142,15 @@ func (s *Server) RunQuotaRefillNotifier(ctx context.Context) {
 const (
 	unlimitedZeroUsageTrialsPath = "/internal/plans/unlimited/zero-usage-trials"
 	unlimitedEndingPeriodsPath   = "/internal/plans/unlimited/ending-periods"
+	unlimitedLongWaitsPath       = "/internal/plans/unlimited/long-waits"
 	unlimitedNudgeMaxRespBytes   = 1 << 20
 
 	// unlimitedRenewalReminderMinutes before the end the reminder goes out.
 	unlimitedRenewalReminderMinutes = 3 * 24 * 60
+
+	// unlimitedLongWaitMinutes is how far back the long-wait tip looks. It
+	// spans several polls, so a short outage loses no email.
+	unlimitedLongWaitMinutes = 2 * 60
 )
 
 // notificationPrefsReader is the read-only preference interface safe for
@@ -181,6 +186,19 @@ func (s *Server) RunUnlimitedRenewalReminder(ctx context.Context) {
 	}
 	s.runUnlimitedMail(ctx, "unlimited renewal reminder", func(store notifications.UnlimitedNudgeStore, sender notifications.Sender, signer *notifications.TokenSigner, lookup notifications.TrialRecipientLookup) (*notifications.UnlimitedNudgeRunner, error) {
 		return notifications.NewUnlimitedRenewalReminderRunner(cfg, store, sender, signer, s.fetchUnlimitedEndingPeriods, lookup, s.notificationsPaused)
+	})
+}
+
+// RunUnlimitedLongWaitTip emails paid subscribers whose slow-lane requests had
+// a long wait about PAYG overflow, until ctx ends. Returns at once when
+// notifications are disabled or unlimited_long_wait_tip_disabled is true.
+func (s *Server) RunUnlimitedLongWaitTip(ctx context.Context) {
+	cfg := s.cfg.Notifications
+	if !cfg.Enabled || cfg.UnlimitedLongWaitTipDisabled {
+		return
+	}
+	s.runUnlimitedMail(ctx, "unlimited long wait tip", func(store notifications.UnlimitedNudgeStore, sender notifications.Sender, signer *notifications.TokenSigner, lookup notifications.TrialRecipientLookup) (*notifications.UnlimitedNudgeRunner, error) {
+		return notifications.NewUnlimitedLongWaitTipRunner(cfg, store, sender, signer, s.fetchUnlimitedLongWaits, lookup, s.notificationsPaused)
 	})
 }
 
@@ -234,6 +252,16 @@ func (s *Server) fetchUnlimitedEndingPeriods(ctx context.Context, afterID int64,
 	}
 	err := s.fetchUnlimitedMailPage(ctx, unlimitedEndingPeriodsPath, q, afterID, limit, &out)
 	return out.Periods, err
+}
+
+func (s *Server) fetchUnlimitedLongWaits(ctx context.Context, afterID int64, limit int) ([]notifications.UnlimitedLongWait, error) {
+	q := url.Values{}
+	q.Set("within_minutes", strconv.Itoa(unlimitedLongWaitMinutes))
+	var out struct {
+		Waits []notifications.UnlimitedLongWait `json:"waits"`
+	}
+	err := s.fetchUnlimitedMailPage(ctx, unlimitedLongWaitsPath, q, afterID, limit, &out)
+	return out.Waits, err
 }
 
 // fetchUnlimitedMailPage reads one page of an internal Unlimited Plan listing.

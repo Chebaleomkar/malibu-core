@@ -48,6 +48,7 @@ type TrialRecipientLookup func(ctx context.Context, accountID string) (TrialReci
 // UnlimitedNudgeStore records idempotent delivery state for trial nudge emails.
 type UnlimitedNudgeStore interface {
 	ClaimEmailNotification(ctx context.Context, accountID, template, dayUTC string, now time.Time) (bool, error)
+	ClaimEmailNotificationOnceSince(ctx context.Context, accountID, template, dayUTC, sinceDayUTC string, now time.Time) (bool, error)
 	FinishEmailNotification(ctx context.Context, accountID, template, dayUTC, status, providerMessageID string, now time.Time) error
 	ReleaseEmailNotificationClaim(ctx context.Context, accountID, template, dayUTC string) error
 	CountEmailNotificationAttemptsCreatedOnDay(ctx context.Context, template, sendDayUTC string) (int, error)
@@ -67,7 +68,10 @@ type unlimitedMail struct {
 	poll     time.Duration
 	// resend tries again at a later poll after a provider outage or a shutdown.
 	resend bool
-	fetch  func(ctx context.Context, afterID int64) ([]unlimitedMailTarget, error)
+	// cooldownDays keeps an account's next email more than that many calendar
+	// days after its last one; 0 means one per account and target day.
+	cooldownDays int
+	fetch        func(ctx context.Context, afterID int64) ([]unlimitedMailTarget, error)
 }
 
 // unlimitedMailTarget is one email to send. DayUTC keys the once-only claim
@@ -304,7 +308,7 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 				}
 				defer leave()
 
-				claimed, err := r.store.ClaimEmailNotification(ctx, trial.AccountID, r.mail.template, dayUTC, now)
+				claimed, err := r.claim(ctx, trial.AccountID, dayUTC, now)
 				if err != nil {
 					return err
 				}
@@ -400,6 +404,18 @@ func (r *UnlimitedNudgeRunner) capReached(ctx context.Context, todayUTC string, 
 		return false, err
 	}
 	return n >= r.cfg.MaxSendsPerRun, nil
+}
+
+func (r *UnlimitedNudgeRunner) claim(ctx context.Context, accountID, dayUTC string, now time.Time) (bool, error) {
+	if r.mail.cooldownDays <= 0 {
+		return r.store.ClaimEmailNotification(ctx, accountID, r.mail.template, dayUTC, now)
+	}
+	day, err := time.Parse("2006-01-02", dayUTC)
+	if err != nil {
+		return false, err
+	}
+	since := day.AddDate(0, 0, -r.mail.cooldownDays).Format("2006-01-02")
+	return r.store.ClaimEmailNotificationOnceSince(ctx, accountID, r.mail.template, dayUTC, since, now)
 }
 
 func (r *UnlimitedNudgeRunner) finish(ctx context.Context, accountID, dayUTC, status, msgID string) {

@@ -319,7 +319,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "304ed291fa2b21e330f5a5b706bb5626b58593802f115fd790201a9de6a1353c",
+      "spec_sha256": "7e12345e9810a75e9baa7ca4412bbaa1860e69e4b6d3c6f28bacaa5e0b7c990c",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "606a45a1ce9b527d6de189da85df4bddfe7bf6641f10821750a65af3dba8643e",
       "modeled_files": [
@@ -336,6 +336,7 @@
         "coordinator/internal/billing/unlimited_busy_behavior.go",
         "coordinator/internal/billing/unlimited_grant.go",
         "coordinator/internal/billing/unlimited_ending.go",
+        "coordinator/internal/billing/unlimited_long_wait.go",
         "coordinator/internal/billing/unlimited_plan.go",
         "coordinator/internal/billing/unlimited_subscription.go",
         "coordinator/internal/billing/unlimited_trial_cards.go",
@@ -346,6 +347,7 @@
         "coordinator/internal/plansapi/handler.go",
         "coordinator/internal/plansapi/unlimited_card.go",
         "coordinator/internal/plansapi/unlimited_ending.go",
+        "coordinator/internal/plansapi/unlimited_long_wait.go",
         "coordinator/internal/plansapi/unlimited_grant.go",
         "coordinator/internal/prepaid/stripe_card_pause.go",
         "coordinator/internal/prepaid/stripe_trial_cards.go",

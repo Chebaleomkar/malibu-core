@@ -52,6 +52,15 @@ func (f *fakeNudgeStore) ClaimEmailNotification(_ context.Context, accountID, te
 	return true, nil
 }
 
+func (f *fakeNudgeStore) ClaimEmailNotificationOnceSince(ctx context.Context, accountID, template, dayUTC, sinceDayUTC string, now time.Time) (bool, error) {
+	for key, row := range f.rows {
+		if strings.HasPrefix(key, accountID+"|"+template+"|") && row.dayUTC >= sinceDayUTC {
+			return false, nil
+		}
+	}
+	return f.ClaimEmailNotification(ctx, accountID, template, dayUTC, now)
+}
+
 func (f *fakeNudgeStore) FinishEmailNotification(ctx context.Context, accountID, template, dayUTC, status, msgID string, _ time.Time) error {
 	if ctx.Err() != nil {
 		f.finishCtxC = true
