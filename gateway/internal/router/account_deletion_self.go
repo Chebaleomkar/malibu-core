@@ -679,7 +679,7 @@ func (s *Server) handleDeletionEmailStart(w http.ResponseWriter, r *http.Request
 		storage.IssuanceCap{Surface: storage.SignupSurfaceDeletionCodeAccount, Key: accountID, Limit: deletionCodesPerHour},
 		storage.IssuanceCap{Surface: storage.SignupSurfaceDeletionCodeDaily, Key: accountID, Limit: deletionCodesPerDay, Since: now.Add(-24 * time.Hour)}))
 	if errors.Is(err, storage.ErrRateLimit) {
-		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "email_auth_rate_limited", "Too many codes requested. Try again later.")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "email_auth_rate_limited", "Too many codes requested. An account gets at most 3 an hour and 5 a day.")
 		return
 	}
 	if err != nil {
@@ -694,6 +694,9 @@ func (s *Server) handleDeletionEmailStart(w http.ResponseWriter, r *http.Request
 		defer cancel()
 		if err := codes.DiscardEmailAuthCode(cleanupCtx, codeID); err != nil {
 			slog.Warn("account deletion code discard failed", "error", err)
+		} else if err := codes.ReleaseIssuance(cleanupCtx, storage.SignupSurfaceDeletionCodeDaily, accountID, now); err != nil {
+			// Nobody can use a discarded code, so it does not count for the day.
+			slog.Warn("account deletion code not given back", "error", err)
 		}
 		writeError(w, http.StatusBadGateway, "server_error", "email_send_failed", "Could not send the code")
 		return

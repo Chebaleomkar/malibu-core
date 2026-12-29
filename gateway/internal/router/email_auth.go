@@ -39,6 +39,7 @@ type emailAuthStore interface {
 	StoreEmailAuthCode(ctx context.Context, code storage.EmailAuthCode, windowStart time.Time, caps []storage.IssuanceCap) error
 	ConsumePriorEmailAuthCodes(ctx context.Context, canonicalEmail, keepCodeID string, now time.Time) error
 	DiscardEmailAuthCode(ctx context.Context, codeID string) error
+	ReleaseIssuance(ctx context.Context, surface, key string, at time.Time) error
 	VerifyAndConsumeEmailAuthCode(ctx context.Context, req sqlite.EmailOTPVerifyRequest) (sqlite.VerifiedAccountResult, error)
 }
 

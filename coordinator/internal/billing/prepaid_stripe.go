@@ -697,7 +697,8 @@ type LateStripePayment struct {
 // after the closure and are not given back yet, oldest first. paymentIntentID
 // limits it to one payment; "" means all. One credited before the closure is
 // never late: the owner saw it, and may have spent it. One that only settled a
-// debt has nothing to give back, and disputed ones have their own review (§7.9).
+// debt has nothing to give back. One with an open or lost dispute has its own
+// review (§7.9); once the dispute is won, the payment is given back too.
 func (s *Store) LateStripePayments(ctx context.Context, paymentIntentID string) ([]LateStripePayment, error) {
 	where, args := "", []any{}
 	if paymentIntentID != "" {
@@ -707,7 +708,7 @@ func (s *Store) LateStripePayments(ctx context.Context, paymentIntentID string) 
 SELECT p.payment_intent_id, p.created_at_utc, x.closed_at_utc, p.clawback_offset_credits
   FROM account_closures x JOIN prepaid_stripe_payments p ON p.account_id = x.account_id
  WHERE p.refunded_credits < p.credited_credits - p.clawback_offset_credits
-   AND NOT EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.account_id = p.account_id AND d.payment_intent_id = p.payment_intent_id)`+where+`
+   AND NOT EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.account_id = p.account_id AND d.payment_intent_id = p.payment_intent_id AND d.status IN ('open', 'lost'))`+where+`
  ORDER BY p.created_at_utc, p.payment_intent_id`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("prepaid stripe: late payments: %w", err)

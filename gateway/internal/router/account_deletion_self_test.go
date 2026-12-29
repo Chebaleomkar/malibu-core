@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -265,9 +266,15 @@ func TestSelfDeletionWalletProof(t *testing.T) {
 	}
 }
 
-type captureSender struct{ last notifications.Message }
+type captureSender struct {
+	last notifications.Message
+	fail bool
+}
 
 func (c *captureSender) Send(_ context.Context, m notifications.Message) (string, error) {
+	if c.fail {
+		return "", errors.New("mail is down")
+	}
 	c.last = m
 	return "id", nil
 }
@@ -624,13 +631,22 @@ func goneAccount(t *testing.T, store *sqlite.Store, id string) string {
 // A stolen key gets few codes a day, however patient it is.
 func TestDeletionCodesPerDay(t *testing.T) {
 	e := newDeletionEnv(t)
-	cfg, at := e.cfg, fixedNow()
+	cfg, at, sender := e.cfg, fixedNow(), &captureSender{}
 	cfg.Auth.EmailOTPAuthEnabled = true
-	srv := New(cfg, e.store, nil, WithNow(func() time.Time { return at }), WithHTTPClient(e.client), WithEmailAuthSender(&captureSender{}))
+	srv := New(cfg, e.store, nil, WithNow(func() time.Time { return at }), WithHTTPClient(e.client), WithEmailAuthSender(sender))
 	t.Cleanup(srv.StopBackgroundLoops)
 	e.h = srv.Handler()
 	e.addAccount(t, "acct_mail", "email", "person@gmail.com", "person@gmail.com")
 	e.key, _ = issueKey(t, e.store, e.cfg, "acct_mail")
+	// A code that never left does not count for the day.
+	sender.fail = true
+	for i := 0; i < 2; i++ {
+		if code, out := e.post(t, accountDeletionEmailStartPath, `{}`); code != http.StatusBadGateway {
+			t.Fatalf("mail down: %d %v", code, out)
+		}
+	}
+	sender.fail = false
+	at = at.Add(2 * time.Hour)
 	for i, want := range []int{200, 200, 200, 429, 200, 200, 429} {
 		if i == 4 || i == 6 {
 			at = at.Add(2 * time.Hour)
@@ -639,7 +655,7 @@ func TestDeletionCodesPerDay(t *testing.T) {
 			t.Fatalf("code %d: %d %v, want %d", i+1, code, out, want)
 		}
 	}
-	at = fixedNow().Add(25 * time.Hour)
+	at = fixedNow().Add(27 * time.Hour)
 	if code, out := e.post(t, accountDeletionEmailStartPath, `{}`); code != http.StatusOK {
 		t.Fatalf("the next day: %d %v", code, out)
 	}

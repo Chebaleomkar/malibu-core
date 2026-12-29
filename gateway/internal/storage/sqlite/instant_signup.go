@@ -265,6 +265,16 @@ func insertIssuanceTx(ctx context.Context, tx *immediateTx, surface, key string,
 	return err
 }
 
+// ReleaseIssuance gives back one reservation of key on surface made at the given
+// time.
+func (s *Store) ReleaseIssuance(ctx context.Context, surface, key string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM public_issuance_events WHERE rowid = (
+			SELECT rowid FROM public_issuance_events
+			WHERE surface = ? AND client_ip = ? AND created_at = ? LIMIT 1)`, surface, key, encodeTime(at.UTC()))
+	return err
+}
+
 // emailIdentityExistsTx compares canonical forms in Go. It reads only the
 // stored addresses in the candidate domains (storage.DomainsForCanonicalEmail:
 // both Gmail domains for a gmail.com canonical form), which the per-IP, per-subnet and

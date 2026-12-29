@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -619,5 +620,36 @@ func TestMarkClosureStripeDoneIfAttemptRespectsConcurrentDefer(t *testing.T) {
 	// Non-closed account DeferAccountClosure is a clean no-op.
 	if err := s.DeferAccountClosure(ctx, "acct_never_closed", "stake", now); err != nil {
 		t.Fatalf("expected no-op for open account, got %v", err)
+	}
+}
+
+// Only what can be given back counts as a late payment.
+func TestLateStripePayments(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx, now := context.Background(), time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	if _, err := store.CloseAccount(ctx, "acct_x", now); err != nil {
+		t.Fatal(err)
+	}
+	for i, pi := range []string{"pi_plain", "pi_absorbed", "pi_part", "pi_open", "pi_lost", "pi_won"} {
+		if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + pi, EventType: "payment_intent.succeeded", PaymentIntentID: pi, AccountID: "acct_x", StripeCustomerID: "cus_x", Source: "checkout", AmountCredits: 5_000_000}, now.Add(time.Duration(i+1)*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mx(t, store, `UPDATE prepaid_stripe_payments SET clawback_offset_credits = 5000000 WHERE payment_intent_id = 'pi_absorbed'`)
+	mx(t, store, `UPDATE prepaid_stripe_payments SET clawback_offset_credits = 2000000 WHERE payment_intent_id = 'pi_part'`)
+	for _, status := range []string{"open", "lost", "won"} {
+		mx(t, store, `INSERT INTO prepaid_stripe_disputes (dispute_id, payment_intent_id, account_id, amount_credits, status, created_at_utc, updated_at_utc)
+VALUES (?, ?, 'acct_x', 5000000, ?, '', '')`, "dp_"+status, "pi_"+status, status)
+	}
+	late, err := store.LateStripePayments(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, p := range late {
+		got = append(got, fmt.Sprintf("%s:%d", p.PaymentIntentID, p.DebtCredits))
+	}
+	if want := "pi_plain:0 pi_part:2000000 pi_won:0"; strings.Join(got, " ") != want {
+		t.Fatalf("late payments = %v, want %s", got, want)
 	}
 }

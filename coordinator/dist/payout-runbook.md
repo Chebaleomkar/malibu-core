@@ -574,6 +574,14 @@ that `attempt_id` in its metadata at Stripe:
   `payment_intent.succeeded`, then the refund or dispute event. They record the
   payment, and the attempt ends.
 
+**After a database restore.** The backup may hold accounts that were closed after
+it was taken. In this order, before the coordinator serves traffic:
+1. Send the Stripe payment, refund and dispute events since the backup again.
+2. Then close those accounts again (SPEC-005 §2.1i).
+
+The other way round, a payment recorded after the closure counts as late and is
+refunded by itself, also when the customer spent it before the restore.
+
 ### 8.1 First deploy of this version
 
 1. Deploy the gateway first: it relays the new refusals of a checkout.
@@ -608,6 +616,19 @@ that `attempt_id` in its metadata at Stripe:
 9. Add the matchers of the new events to the alert rules by hand: the deploy does
    not change them. `synthetic-alerts/catalog.tsv` lists every event with its
    severity. Then verify the alerts with `synthetic-alerts/emit.sh`.
+10. Subscribe the Stripe endpoint to `refund.failed`. Without it
+   `stripe_refund_failed` never fires.
+11. The first start refunds every payment that reached an account after it was
+   closed and is not refunded yet. Before the deploy, list them (read only):
+   ```sql
+   SELECT p.payment_intent_id, p.account_id, p.credited_credits, p.refunded_credits,
+          p.clawback_offset_credits, p.created_at_utc, x.closed_at_utc
+     FROM account_closures x JOIN prepaid_stripe_payments p ON p.account_id = x.account_id
+    WHERE p.refunded_credits < p.credited_credits - p.clawback_offset_credits
+      AND julianday(p.created_at_utc) >= julianday(x.closed_at_utc);
+   ```
+   One that was already paid back outside Stripe would be paid twice: settle it
+   before the deploy.
 
 ### 8.2 Going back to an earlier version
 
