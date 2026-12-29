@@ -27,6 +27,7 @@ var (
 		storage.EmailTemplateQuotaRefill,
 		storage.EmailTemplateUnlimitedTrialNudge,
 		storage.EmailTemplateUnlimitedRenewalReminder,
+		storage.EmailTemplateUnlimitedLongWait,
 		storage.EmailTemplatePaymentTopUpConfirmed,
 		storage.EmailTemplatePaymentAutoRechargeConfirmed,
 		storage.EmailTemplatePaymentPlanConfirmed,

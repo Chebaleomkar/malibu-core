@@ -337,3 +337,20 @@ func TestFetchZeroUsageUnlimitedTrialsAndRecipientLookup(t *testing.T) {
 		t.Fatalf("unsubscribed=%+v err=%v", rec, err)
 	}
 }
+
+func TestFetchUnlimitedLongWaits(t *testing.T) {
+	var gotPath, gotQuery, gotAuth string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotPath, gotQuery, gotAuth = r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization")
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"object":"list","waits":[{"id":42,"account_id":"acct_1","last_wait_utc":"2026-12-29T03:33:10Z"}]}`), nil
+	})}
+	_, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client))
+	waits, err := s.fetchUnlimitedLongWaits(context.Background(), 10, 100)
+	if err != nil || len(waits) != 1 || waits[0].ID != 42 || waits[0].AccountID != "acct_1" || waits[0].LastWaitUTC != "2026-12-29T03:33:10Z" {
+		t.Fatalf("waits=%+v err=%v", waits, err)
+	}
+	if gotPath != "/internal/plans/unlimited/long-waits" || gotQuery != "after_id=10&limit=100&within_minutes=1440" || gotAuth != "Bearer "+cfg.Coordinator.UpstreamCoordinatorBearer() {
+		t.Fatalf("request path=%q query=%q", gotPath, gotQuery)
+	}
+}

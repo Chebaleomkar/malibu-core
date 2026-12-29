@@ -47,6 +47,10 @@ type NotificationsConfig struct {
 	// an Unlimited period that does not renew by itself. Ships enabled whenever
 	// notifications.enabled is true.
 	UnlimitedRenewalReminderDisabled bool `yaml:"unlimited_renewal_reminder_disabled"`
+	// UnlimitedLongWaitTipDisabled turns off the email that tells a subscriber
+	// with a long slow-lane wait about PAYG overflow. Ships enabled whenever
+	// notifications.enabled is true.
+	UnlimitedLongWaitTipDisabled bool `yaml:"unlimited_long_wait_tip_disabled"`
 	// PaymentEmailsDisabled turns off transactional payment confirmation emails.
 	// Ships enabled whenever notifications.enabled is true.
 	PaymentEmailsDisabled      bool `yaml:"payment_emails_disabled"`

@@ -142,10 +142,15 @@ func (s *Server) RunQuotaRefillNotifier(ctx context.Context) {
 const (
 	unlimitedZeroUsageTrialsPath = "/internal/plans/unlimited/zero-usage-trials"
 	unlimitedEndingPeriodsPath   = "/internal/plans/unlimited/ending-periods"
+	unlimitedLongWaitsPath       = "/internal/plans/unlimited/long-waits"
 	unlimitedNudgeMaxRespBytes   = 1 << 20
 
 	// unlimitedRenewalReminderMinutes before the end the reminder goes out.
 	unlimitedRenewalReminderMinutes = 3 * 24 * 60
+
+	// unlimitedLongWaitMinutes is how far back the long-wait tip looks. A day
+	// covers a pause until the next UTC day after a provider stop.
+	unlimitedLongWaitMinutes = 24 * 60
 )
 
 // notificationPrefsReader is the read-only preference interface safe for
@@ -181,6 +186,19 @@ func (s *Server) RunUnlimitedRenewalReminder(ctx context.Context) {
 	}
 	s.runUnlimitedMail(ctx, "unlimited renewal reminder", func(store notifications.UnlimitedNudgeStore, sender notifications.Sender, signer *notifications.TokenSigner, lookup notifications.TrialRecipientLookup) (*notifications.UnlimitedNudgeRunner, error) {
 		return notifications.NewUnlimitedRenewalReminderRunner(cfg, store, sender, signer, s.fetchUnlimitedEndingPeriods, lookup, s.notificationsPaused)
+	})
+}
+
+// RunUnlimitedLongWaitTip emails paid subscribers whose slow-lane requests had
+// a long wait about PAYG overflow, until ctx ends. Returns at once when
+// notifications are disabled or unlimited_long_wait_tip_disabled is true.
+func (s *Server) RunUnlimitedLongWaitTip(ctx context.Context) {
+	cfg := s.cfg.Notifications
+	if !cfg.Enabled || cfg.UnlimitedLongWaitTipDisabled {
+		return
+	}
+	s.runUnlimitedMail(ctx, "unlimited long wait tip", func(store notifications.UnlimitedNudgeStore, sender notifications.Sender, signer *notifications.TokenSigner, lookup notifications.TrialRecipientLookup) (*notifications.UnlimitedNudgeRunner, error) {
+		return notifications.NewUnlimitedLongWaitTipRunner(cfg, store, sender, signer, s.fetchUnlimitedLongWaits, lookup, s.notificationsPaused)
 	})
 }
 
@@ -234,6 +252,16 @@ func (s *Server) fetchUnlimitedEndingPeriods(ctx context.Context, afterID int64,
 	}
 	err := s.fetchUnlimitedMailPage(ctx, unlimitedEndingPeriodsPath, q, afterID, limit, &out)
 	return out.Periods, err
+}
+
+func (s *Server) fetchUnlimitedLongWaits(ctx context.Context, afterID int64, limit int) ([]notifications.UnlimitedLongWait, error) {
+	q := url.Values{}
+	q.Set("within_minutes", strconv.Itoa(unlimitedLongWaitMinutes))
+	var out struct {
+		Waits []notifications.UnlimitedLongWait `json:"waits"`
+	}
+	err := s.fetchUnlimitedMailPage(ctx, unlimitedLongWaitsPath, q, afterID, limit, &out)
+	return out.Waits, err
 }
 
 // fetchUnlimitedMailPage reads one page of an internal Unlimited Plan listing.
@@ -542,10 +570,10 @@ func (s *Server) writeUnsubscribeResult(w http.ResponseWriter, r *http.Request, 
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	w.WriteHeader(status)
-	title, body, form := "You're unsubscribed", "You will no longer get reminder or daily free-quota emails from Malibu. Your account and API keys are unchanged.", ""
+	title, body, form := "You're unsubscribed", "You will no longer get reminder, tip or daily free-quota emails from Malibu. Your account and API keys are unchanged.", ""
 	switch {
 	case status == http.StatusOK && confirmToken != "":
-		title, body = "Stop Malibu email reminders?", "You will no longer get setup reminders or daily free-quota emails from Malibu. Your account and API keys are unchanged."
+		title, body = "Stop Malibu email reminders?", "You will no longer get reminder, tip or daily free-quota emails from Malibu. Your account and API keys are unchanged."
 		form = `<form method="post" action="` + html.EscapeString(notifications.UnsubscribePath+"?token="+url.QueryEscape(confirmToken)) + `" style="margin:24px 0 0 0;">` +
 			`<button type="submit" style="background-color:#F76B57;color:#FAFBFF;border:0;border-radius:10px;padding:13px 22px;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer;">Unsubscribe</button></form>`
 	case status == http.StatusOK:

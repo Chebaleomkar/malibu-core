@@ -460,3 +460,37 @@ func TestReleaseEmailNotificationClaim(t *testing.T) {
 		t.Fatalf("re-claim after sent release: ok=%v err=%v, want false", ok, err)
 	}
 }
+
+func TestClaimEmailNotificationOnceSince(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Date(2026, 12, 29, 1, 0, 0, 0, time.UTC)
+	claim := func(acct, template, day, since string) bool {
+		t.Helper()
+		ok, err := s.ClaimEmailNotificationOnceSince(ctx, acct, template, day, since, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	tip := storage.EmailTemplateUnlimitedLongWait
+	if !claim("acct_1", tip, "2026-12-29", "2026-11-29") {
+		t.Fatal("first claim refused")
+	}
+	if claim("acct_1", tip, "2026-12-29", "2026-11-29") || claim("acct_1", tip, "2027-01-28", "2026-12-29") {
+		t.Fatal("claimed again inside the period")
+	}
+	if !claim("acct_2", tip, "2026-12-29", "2026-11-29") || !claim("acct_1", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-29", "2026-11-29") {
+		t.Fatal("another account or template refused")
+	}
+	if !claim("acct_1", tip, "2027-01-29", "2026-12-30") {
+		t.Fatal("claim after the period refused")
+	}
+	// A released claim does not count.
+	if err := s.ReleaseEmailNotificationClaim(ctx, "acct_2", tip, "2026-12-29"); err != nil {
+		t.Fatal(err)
+	}
+	if !claim("acct_2", tip, "2026-12-30", "2026-11-30") {
+		t.Fatal("claim after a release refused")
+	}
+}

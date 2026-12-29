@@ -690,6 +690,8 @@ func main() {
 	go gatewayRouter.RunUnlimitedTrialNudgeNotifier(bgCtx)
 	// Reminder before a non-renewing Unlimited period ends; same conditions.
 	go gatewayRouter.RunUnlimitedRenewalReminder(bgCtx)
+	// Tip for subscribers with long slow-lane waits; same conditions.
+	go gatewayRouter.RunUnlimitedLongWaitTip(bgCtx)
 	// Transactional payment confirmation emails; returns at once unless
 	// notifications.enabled is true and payment_emails_disabled is false.
 	go gatewayRouter.RunPaymentEmailNotifier(bgCtx)
