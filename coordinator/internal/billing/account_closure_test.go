@@ -653,3 +653,37 @@ VALUES (?, ?, 'acct_x', 5000000, ?, '', '')`, "dp_"+status, "pi_"+status, status
 		t.Fatalf("late payments = %v, want %s", got, want)
 	}
 }
+
+// A late payment that settles a debt when its dispute is won is kept.
+func TestLateStripePaymentSettlesDebtOnDisputeWin(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx, now := context.Background(), time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	credit := func(pi string) {
+		t.Helper()
+		if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + pi, EventType: "payment_intent.succeeded", PaymentIntentID: pi, AccountID: "acct_x", StripeCustomerID: "cus_x", Source: "checkout", AmountCredits: 5_000_000}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	credit("pi_old")
+	mx(t, store, `UPDATE prepaid_balances SET spent_credits = 5000000 WHERE account_id = 'acct_x'`)
+	if _, err := store.CloseAccount(ctx, "acct_x", now); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	credit("pi_late")
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_open", "dp_late", "pi_late", 5_000_000, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeRefund(ctx, "evt_old", "pi_old", 5_000_000, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_won", "dp_late", "won", now); err != nil {
+		t.Fatal(err)
+	}
+	if n := closureCount(t, store, `SELECT clawback_offset_credits FROM prepaid_stripe_payments WHERE payment_intent_id = 'pi_late'`); n != 5_000_000 {
+		t.Fatalf("debt settled by the payment = %d, want 5000000", n)
+	}
+	if late, err := store.LateStripePayments(ctx, ""); err != nil || len(late) != 0 {
+		t.Fatalf("late payments = %+v, %v", late, err)
+	}
+}

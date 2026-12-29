@@ -1115,6 +1115,16 @@ SELECT COALESCE(clawback_owed_credits, 0) FROM prepaid_stripe_customers WHERE ac
 			restore -= offsetFromRestore
 			settledOwed -= offsetFromRestore
 			totalOwedReduction := releaseShortfall + offsetFromRestore
+			if offsetFromRestore > 0 {
+				// This part of the payment settled a debt, as it can at credit time.
+				if _, err := conn.ExecContext(ctx, `
+UPDATE prepaid_stripe_payments
+   SET clawback_offset_credits = MIN(clawback_offset_credits + ?, credited_credits),
+       updated_at_utc = ?
+ WHERE payment_intent_id = ?`, offsetFromRestore, stamp, paymentIntentID); err != nil {
+					return fmt.Errorf("prepaid stripe: record debt settled on dispute win: %w", err)
+				}
+			}
 			var deductFromBalance int64
 			if restore == 0 && settledOwed > 0 {
 				bal, err := prepaidBalance(ctx, conn, accountID)

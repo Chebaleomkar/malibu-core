@@ -575,7 +575,7 @@ that `attempt_id` in its metadata at Stripe:
   payment, and the attempt ends.
 
 **After a database restore.** The backup may hold accounts that were closed after
-it was taken. In this order, before the coordinator serves traffic:
+it was taken. In this order, before the gateway serves customers:
 1. Send the Stripe payment, refund and dispute events since the backup again.
 2. Then close those accounts again (SPEC-005 §2.1i).
 
@@ -616,19 +616,6 @@ refunded by itself, also when the customer spent it before the restore.
 9. Add the matchers of the new events to the alert rules by hand: the deploy does
    not change them. `synthetic-alerts/catalog.tsv` lists every event with its
    severity. Then verify the alerts with `synthetic-alerts/emit.sh`.
-10. Subscribe the Stripe endpoint to `refund.failed`. Without it
-   `stripe_refund_failed` never fires.
-11. The first start refunds every payment that reached an account after it was
-   closed and is not refunded yet. Before the deploy, list them (read only):
-   ```sql
-   SELECT p.payment_intent_id, p.account_id, p.credited_credits, p.refunded_credits,
-          p.clawback_offset_credits, p.created_at_utc, x.closed_at_utc
-     FROM account_closures x JOIN prepaid_stripe_payments p ON p.account_id = x.account_id
-    WHERE p.refunded_credits < p.credited_credits - p.clawback_offset_credits
-      AND julianday(p.created_at_utc) >= julianday(x.closed_at_utc);
-   ```
-   One that was already paid back outside Stripe would be paid twice: settle it
-   before the deploy.
 
 ### 8.2 Going back to an earlier version
 
@@ -646,6 +633,29 @@ An earlier binary computes the provider earnings cache from the start, and this
 version does so again when it returns, unless no credit is marked as card-funded
 yet. Until that is done, `/providers/{id}/earnings` is slower and the waiting
 amounts are left out.
+
+### 8.3 First deploy with refunds for closed accounts (SPEC-005 v0.6.105)
+
+The coordinator and the gateway can go in either order. Before the coordinator:
+1. Its first start refunds the payments that reached an account after it was closed
+   and are still here. List them (read only):
+   ```sql
+   SELECT p.payment_intent_id, p.account_id, p.credited_credits, p.refunded_credits,
+          p.clawback_offset_credits, p.created_at_utc, x.closed_at_utc
+     FROM account_closures x JOIN prepaid_stripe_payments p ON p.account_id = x.account_id
+    WHERE p.refunded_credits < p.credited_credits - p.clawback_offset_credits
+      AND julianday(p.created_at_utc) >= julianday(x.closed_at_utc)
+      AND NOT EXISTS (SELECT 1 FROM prepaid_stripe_disputes d
+                       WHERE d.payment_intent_id = p.payment_intent_id
+                         AND d.status IN ('open', 'lost'));
+   ```
+   Those with `clawback_offset_credits` above 0 are only reported, not refunded.
+2. Look for payments that were already paid back outside Stripe; they would be paid
+   twice. If there is one, do not deploy, and escalate: nothing here can leave out a
+   single payment.
+3. Subscribe the Stripe endpoint to `refund.failed`. Without it
+   `stripe_refund_failed` never fires.
+4. Add alert matchers for `late_payment_unreturned` and `stripe_refund_failed`.
 
 ---
 
