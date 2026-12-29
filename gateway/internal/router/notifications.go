@@ -573,7 +573,7 @@ func (s *Server) writeUnsubscribeResult(w http.ResponseWriter, r *http.Request, 
 	title, body, form := "You're unsubscribed", "You will no longer get reminder, tip or daily free-quota emails from Malibu. Your account and API keys are unchanged.", ""
 	switch {
 	case status == http.StatusOK && confirmToken != "":
-		title, body = "Stop Malibu email reminders?", "You will no longer get setup reminders or daily free-quota emails from Malibu. Your account and API keys are unchanged."
+		title, body = "Stop Malibu email reminders?", "You will no longer get reminder, tip or daily free-quota emails from Malibu. Your account and API keys are unchanged."
 		form = `<form method="post" action="` + html.EscapeString(notifications.UnsubscribePath+"?token="+url.QueryEscape(confirmToken)) + `" style="margin:24px 0 0 0;">` +
 			`<button type="submit" style="background-color:#F76B57;color:#FAFBFF;border:0;border-radius:10px;padding:13px 22px;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer;">Unsubscribe</button></form>`
 	case status == http.StatusOK:

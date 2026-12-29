@@ -71,13 +71,13 @@ func TestUnlimitedLongWaitTipSendsOnceIn30Days(t *testing.T) {
 	if res := pass(0); res.Sent != 1 || res.SkippedIneligible != 1 {
 		t.Fatalf("first pass %+v", res)
 	}
-	for _, days := range []int{0, 1, 29} { // the same day, day 1 and day 30
+	for _, days := range []int{0, 1, 30} { // the same day, day 1 and day 31
 		if res := pass(days); res.Sent != 0 || res.AlreadyClaimed != 1 {
 			t.Fatalf("+%d days %+v", days, res)
 		}
 	}
 	if res := pass(1); res.Sent != 1 {
-		t.Fatalf("day 31 %+v", res)
+		t.Fatalf("day 32 %+v", res)
 	}
 	if len(sender.sent) != 2 || sender.sent[0].IdempotencyKey != "unlimited-long-wait-tip:acct_1:period-7" {
 		t.Fatalf("sent %+v", sender.sent)

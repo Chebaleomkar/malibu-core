@@ -16,8 +16,10 @@ import (
 const UnlimitedOverflowSettingURL = "https://malibu.tech/console/balance/?action=unlimited-overflow"
 
 const (
-	unlimitedLongWaitPoll         = 15 * time.Minute
-	unlimitedLongWaitCooldownDays = 30
+	unlimitedLongWaitPoll = 15 * time.Minute
+	// The cooldown counts from the day of the wait, and the email can go out up
+	// to a day later: 31 keeps two emails at least 30 days apart.
+	unlimitedLongWaitCooldownDays = 31
 )
 
 // UnlimitedLongWait is one paid subscriber with a recent long slow-lane wait,
