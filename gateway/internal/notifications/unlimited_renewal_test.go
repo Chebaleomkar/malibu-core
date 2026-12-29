@@ -50,10 +50,12 @@ func TestUnlimitedRenewalReminderSendsOncePerPeriod(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
-	// An outage of the provider does not lose the reminder.
-	sender.err = ErrTransientSend
-	if res, err := runner.RunOnce(context.Background()); err != nil || res.Failed != 1 {
-		t.Fatalf("outage %+v err=%v", res, err)
+	// A provider outage or a shutdown does not lose the reminder.
+	for _, outage := range []error{ErrTransientSend, context.Canceled} {
+		sender.err = outage
+		if res, err := runner.RunOnce(context.Background()); err != nil || res.Failed != 1 {
+			t.Fatalf("%v: %+v err=%v", outage, res, err)
+		}
 	}
 	sender.err = nil
 	if res, err := runner.RunOnce(context.Background()); err != nil || res.Sent != 1 || res.SkippedIneligible != 1 {

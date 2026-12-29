@@ -65,7 +65,7 @@ type unlimitedMail struct {
 	name     string // log prefix and provider idempotency prefix
 	template string
 	poll     time.Duration
-	// resend tries again at a later poll after an outage of the provider.
+	// resend tries again at a later poll after a provider outage or a shutdown.
 	resend bool
 	fetch  func(ctx context.Context, afterID int64) ([]unlimitedMailTarget, error)
 }
@@ -354,7 +354,7 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 				if err != nil {
 					res.Failed++
 					slog.Warn(r.mail.name+" send failed", "account_id", trial.AccountID, "error", err)
-					if r.mail.resend && (errors.Is(err, ErrTransientSend) || errors.Is(err, ErrProviderStop)) {
+					if r.mail.resend && (errors.Is(err, ErrTransientSend) || errors.Is(err, ErrProviderStop) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 						r.releaseClaim(ctx, trial.AccountID, dayUTC)
 					} else {
 						r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusFailed, "")

@@ -64,7 +64,7 @@ func (s *Service) quoteUnlimitedPeriod(ctx context.Context, w http.ResponseWrite
 		writeError(w, http.StatusConflict, "invalid_request_error", "mode_unavailable", "Paying for the Unlimited plan by Alipay or WeChat Pay is not available")
 	case errors.As(err, &short):
 		cents := (short.ShortCredits + 9_999) / 10_000
-		writeError(w, http.StatusConflict, "invalid_request_error", "balance_owed", fmt.Sprintf("This account owes $%d.%02d, which a payment settles first. Top up at least that amount by card, then buy the plan", cents/100, cents%100))
+		writeError(w, http.StatusConflict, "invalid_request_error", "balance_owed", fmt.Sprintf("This account has an unpaid amount that a payment settles first. Top up at least $%d.%02d by card, then buy the plan", cents/100, cents%100))
 	case errors.Is(err, billing.ErrPlanInvalidInput):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_seats", "seats must be between 1 and "+strconv.Itoa(billing.UnlimitedMaxAgents))
 	case errors.Is(err, billing.ErrUnlimitedNotRenewableYet):
