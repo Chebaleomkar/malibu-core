@@ -94,11 +94,11 @@ func (s *Server) selfDeletionPreview(ctx context.Context, accountID, reqID strin
 			p.SignInMethods = append(p.SignInMethods, i.Provider)
 		}
 		if i.Provider == auth.WalletAuthChainEVM {
-			known, err := s.walletSellerKnown(ctx, sellermarket.SellerAccountIDForWallet(i.ProviderUserID))
+			open, err := s.walletSellerOpen(ctx, sellermarket.SellerAccountIDForWallet(i.ProviderUserID))
 			if err != nil {
 				return p, err
 			}
-			p.SeparateSellerAccount = p.SeparateSellerAccount || known
+			p.SeparateSellerAccount = p.SeparateSellerAccount || open
 		}
 	}
 	if email := s.deletionEmail(identities); email != "" {
@@ -112,6 +112,18 @@ func (s *Server) selfDeletionPreview(ctx context.Context, accountID, reqID strin
 		p.Blockers = append(p.Blockers, deletionBlockerOwed)
 	}
 	return p, nil
+}
+
+// walletSellerOpen reports a wallet-only seller account that is not deleted.
+// Its rows stay after a deletion.
+func (s *Server) walletSellerOpen(ctx context.Context, sellerID string) (bool, error) {
+	known, err := s.walletSellerKnown(ctx, sellerID)
+	store, ok := s.store.(accountDeletionStore)
+	if err != nil || !known || !ok {
+		return known, err
+	}
+	deletion, err := store.LookupAccountDeletion(ctx, sellerID)
+	return deletion == nil, err
 }
 
 // deletionEmail is the address a deletion code goes to: that of an email or
@@ -151,13 +163,23 @@ func (s *Server) admitSelfDeletion(w http.ResponseWriter, r *http.Request, body 
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return "", nil, false
 	}
-	if state := s.deletionOfKeyAccount(r); state != nil {
-		writeAccountDeleted(w, state)
-		return "", nil, false
-	}
-	validation, ok := s.rejectEphemeralTokensForBilling(w, r)
+	validation, ok := s.rejectEphemeralTokensForBilling(&discardResponseWriter{hdr: http.Header{}}, r)
 	if !ok {
-		return "", nil, false
+		// Asked after the refusal, so that a deletion that revokes the key right
+		// now is not taken for a revoked key.
+		state, err := s.deletionOfKeyAccount(r)
+		if err != nil {
+			slog.Warn("account deletion state read failed", "request_id", requestID(r), "error", err)
+			writeDeletionUnknown(w)
+			return "", nil, false
+		}
+		if state != nil {
+			writeAccountDeleted(w, state)
+			return "", nil, false
+		}
+		if validation, ok = s.rejectEphemeralTokensForBilling(w, r); !ok {
+			return "", nil, false
+		}
 	}
 	// Per key, so that a stolen one cannot keep the owner from deleting.
 	if d := s.programRateLimiter().allowPerMinute("acct|"+validation.AccountID+"|"+validation.KeyID+"|account_deletion", deletionAccountRPM, s.now()); !d.Admitted {
@@ -179,22 +201,41 @@ func (s *Server) admitSelfDeletion(w http.ResponseWriter, r *http.Request, body 
 // deletionOfKeyAccount returns the started deletion of the account whose key
 // the request carries. A deletion revokes the keys, so without this a repeated
 // request could not tell a deleted account from a merely revoked key.
-func (s *Server) deletionOfKeyAccount(r *http.Request) *storage.AccountDeletionState {
+func (s *Server) deletionOfKeyAccount(r *http.Request) (*storage.AccountDeletionState, error) {
 	token, ok := extractBearerToken(r.Header.Get("Authorization"))
 	store, storeOK := s.store.(accountDeletionStore)
 	if !ok || token == "" || !storeOK || sellermarket.IsSellerAPIKey(token) || strings.HasPrefix(token, walletSessionBearerPrefix) {
-		return nil
+		return nil, nil
 	}
 	v, err := s.keyMgr.Validate(r.Context(), s.readStore(), token)
-	if err != nil || v.Active || v.AccountID == "" {
-		return nil
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, nil
 	}
-	state, err := store.LookupAccountDeletion(r.Context(), v.AccountID)
+	if err != nil || v.Active || v.AccountID == "" {
+		return nil, err
+	}
+	return store.LookupAccountDeletion(r.Context(), v.AccountID)
+}
+
+// answerStartedDeletion answers with the state of a deletion that another
+// click, tab or gateway started. It returns false, without an answer, when
+// there is none: only then may a refusal say that nothing was deleted.
+func answerStartedDeletion(w http.ResponseWriter, r *http.Request, store selfDeletionStore, accountID string) bool {
+	state, err := store.LookupAccountDeletion(r.Context(), accountID)
 	if err != nil {
 		slog.Warn("account deletion state read failed", "request_id", requestID(r), "error", err)
-		return nil
+		writeDeletionUnknown(w)
+		return true
 	}
-	return state
+	if state == nil {
+		return false
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": deletionStatus(state)})
+	return true
+}
+
+func writeDeletionUnknown(w http.ResponseWriter) {
+	writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account_deletion_unknown", "Could not check whether this account was deleted. Retry shortly")
 }
 
 func writeAccountDeleted(w http.ResponseWriter, state *storage.AccountDeletionState) {
@@ -279,23 +320,20 @@ func (s *Server) handleSelfDeletion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := store.CheckDeletionTicket(r.Context(), ticketHash, accountID, s.now()); err != nil {
-		writeDeletionTicketError(w, err)
+		// The deletion that spent the ticket may be this owner's other click.
+		if !answerStartedDeletion(w, r, store, accountID) {
+			writeDeletionTicketError(w, err)
+		}
 		return
 	}
 	unlock, locked := lockKeyManagement(r.Context(), accountID)
-	if !locked {
-		writeDeletionUnavailable(w)
+	if !locked { // what holds the lock may be a deletion
+		writeDeletionUnknown(w)
 		return
 	}
 	// A second click or tab may have started the deletion meanwhile.
-	started, err := store.LookupAccountDeletion(r.Context(), accountID)
-	if err != nil || started != nil {
+	if answerStartedDeletion(w, r, store, accountID) {
 		unlock()
-		if err != nil {
-			writeDeletionUnavailable(w)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": deletionStatus(started)})
 		return
 	}
 	waived, ok := s.beginSelfDeletion(w, r, store, accountID, ticketHash, req.WaiveReferralEarnings, req.Shown)
@@ -315,19 +353,33 @@ func (s *Server) handleSelfDeletion(w http.ResponseWriter, r *http.Request) {
 // shownLosses is what the preview told the owner. A missing field counts as
 // nothing shown.
 type shownLosses struct {
-	UnspentBalance     string `json:"unspent_balance"`
-	PromoCredit        string `json:"promo_credit"`
-	SubscriptionActive bool   `json:"subscription_active"`
+	UnspentBalance      string `json:"unspent_balance"`
+	PromoCredit         string `json:"promo_credit"`
+	SubscriptionActive  bool   `json:"subscription_active"`
+	SubscriptionEndsUTC string `json:"subscription_ends_utc"`
 }
 
 // cover reports whether the owner loses no more than they were shown.
 func (l shownLosses) cover(p accountDeletionPreview) bool {
 	covered := func(now, shown string) bool {
-		n, _ := parseUSDCToCredits(now)
+		n, ok := parseUSDCToCredits(now)
 		seen, _ := parseUSDCToCredits(shown)
-		return n <= seen
+		return n <= seen && (ok || now == "")
 	}
-	return covered(p.UnspentBalance, l.UnspentBalance) && covered(p.PromoCredit, l.PromoCredit) && (l.SubscriptionActive || !p.SubscriptionActive)
+	return covered(p.UnspentBalance, l.UnspentBalance) && covered(p.PromoCredit, l.PromoCredit) && l.coverPlan(p)
+}
+
+// coverPlan: a renewal since then adds paid time the owner did not see.
+func (l shownLosses) coverPlan(p accountDeletionPreview) bool {
+	if !p.SubscriptionActive {
+		return true
+	}
+	if !l.SubscriptionActive || p.SubscriptionEndsUTC == "" {
+		return l.SubscriptionActive
+	}
+	ends, err := time.Parse(time.RFC3339, p.SubscriptionEndsUTC)
+	seen, seenErr := time.Parse(time.RFC3339, l.SubscriptionEndsUTC)
+	return err == nil && seenErr == nil && !ends.After(seen)
 }
 
 // beginSelfDeletion refuses a blocked account and shuts any other. It has
@@ -371,7 +423,10 @@ func (s *Server) beginSelfDeletion(w http.ResponseWriter, r *http.Request, store
 		if !errors.Is(err, storage.ErrDeletionTicketInvalid) {
 			slog.Error("account deletion could not start", "request_id", requestID(r), "error", err)
 		}
-		writeDeletionTicketError(w, err)
+		// A commit whose answer was lost, or another gateway's deletion.
+		if !answerStartedDeletion(w, r, store, accountID) {
+			writeDeletionTicketError(w, err)
+		}
 		return "", false
 	}
 	return waived, true

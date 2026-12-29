@@ -939,6 +939,10 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			s.noteDisputedCard(r.Context(), ss, accountID, obj.PaymentIntent)
 		}
 		s.logUnlimitedPeriodResult(accountID, obj.PaymentIntent, seats, res)
+		if err := s.refundLatePayment(r.Context(), event.ID, accountID, obj.PaymentIntent); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not refund a payment to a closed account")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "credited": !res.AlreadyProcessed && !res.AlreadyCredited})
 
 	case "payment_intent.succeeded":
@@ -1022,6 +1026,10 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			s.cfg.Logger.Info().Str("event_id", event.ID).Str("account_id", accountID).Str("payment_intent_id", obj.ID).Str("source", source).Int64("credits", credits).Msg("stripe payment_intent credited")
 		}
 		s.logUnlimitedPeriodResult(accountID, obj.ID, seats, res)
+		if err := s.refundLatePayment(r.Context(), event.ID, accountID, obj.ID); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not refund a payment to a closed account")
+			return
+		}
 		// The checkout event may have credited the payment before its card was
 		// known.
 		if !res.AlreadyProcessed && (!res.AlreadyCredited || fingerprint != "") {

@@ -436,6 +436,15 @@ func (s *Store) CreditStripeDeposit(ctx context.Context, in StripeDepositInput, 
 
 	var res StripeDepositResult
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		// A closure that committed while this waited is the earlier of the two:
+		// LateStripePayment compares the times.
+		if closedAt, closed, err := accountClosedAtQ(ctx, conn, in.AccountID); err != nil {
+			return err
+		} else if closed && now.Before(closedAt) {
+			now = closedAt
+			stamp = now.UTC().Format(time.RFC3339Nano)
+		}
+
 		// 1. Verify customer-to-account binding before recording event so a spoofed
 		// or mismatched payload fails closed.
 		var boundCustomerID string
@@ -674,6 +683,40 @@ UPDATE prepaid_stripe_auto_recharge
 		return nil
 	})
 	return res, err
+}
+
+// LateStripePayment is a payment credited after its account was closed.
+type LateStripePayment struct {
+	Late bool
+	// DebtCredits is the part that settled an amount the account owed.
+	DebtCredits int64
+}
+
+// LateStripePaymentFor reports whether a credited payment came in after its
+// account was closed and is not refunded yet. One credited before the closure
+// is never late: the owner saw it, and may have spent it.
+func (s *Store) LateStripePaymentFor(ctx context.Context, paymentIntentID string) (LateStripePayment, error) {
+	var accountID, created string
+	var credited, refunded, debt int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT account_id, created_at_utc, credited_credits, refunded_credits, clawback_offset_credits
+  FROM prepaid_stripe_payments WHERE payment_intent_id = ?`, strings.TrimSpace(paymentIntentID)).
+		Scan(&accountID, &created, &credited, &refunded, &debt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return LateStripePayment{}, nil
+	}
+	if err != nil {
+		return LateStripePayment{}, fmt.Errorf("prepaid stripe: late payment lookup: %w", err)
+	}
+	closedAt, closed, err := accountClosedAtQ(ctx, s.db, accountID)
+	if err != nil || !closed || refunded >= credited {
+		return LateStripePayment{}, err
+	}
+	createdAt, err := time.Parse(time.RFC3339Nano, created)
+	if err != nil {
+		return LateStripePayment{}, fmt.Errorf("prepaid stripe: late payment time: %w", err)
+	}
+	return LateStripePayment{Late: !createdAt.Before(closedAt), DebtCredits: debt}, nil
 }
 
 func saveStripePaymentMethodTx(ctx context.Context, conn *sql.Conn, accountID, pmID, brand, last4, stamp string) error {

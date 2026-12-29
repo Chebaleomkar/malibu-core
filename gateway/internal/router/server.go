@@ -3572,7 +3572,7 @@ var gatewayRetryableByCode = map[string]bool{
 	"support_token_failed":       true,
 	"support_unavailable":        true,
 	// SPEC-006 §5.16: nothing was deleted; the same request can be repeated.
-	"account_deletion_unavailable": true,
+	"account_deletion_unavailable": true, "account_deletion_unknown": true,
 	// Transient client upload timeout (HTTP 408): safe to retry on a fresh
 	// connection before any provider work or billing occurred. Distinct from
 	// request_timeout (permanent stream-ceiling cutoff).

@@ -8026,7 +8026,7 @@ var gatewayEmittedErrorCodes = []string{
 	"promo_signin_required",
 	"invalid_seats", "plan_already_active", "plan_sold_out", "plan_sales_closed", "mode_unavailable", "balance_owed",
 	"account_deleted", "account_deletion_changed", "account_deletion_needs_support", "deletion_sign_in_required", "deletion_wallet_mismatch", "promo_sign_in_held",
-	"deletion_not_confirmed", "account_deletion_blocked", "account_deletion_unavailable", "invalid_account_deletion", "deletion_account_not_found", "seller_account_deleted",
+	"deletion_not_confirmed", "account_deletion_blocked", "account_deletion_unavailable", "account_deletion_unknown", "invalid_account_deletion", "deletion_account_not_found", "seller_account_deleted",
 	// SPEC-006 v0.9.166 replication fence.
 	"replication_fenced", "replication_not_primary", "invalid_drain_timeout", "replication_fence_aborted", "replication_fence_prepare_failed",
 	"replication_demote_in_progress", "invalid_demote_confirmation", "replication_not_fenced_drained",

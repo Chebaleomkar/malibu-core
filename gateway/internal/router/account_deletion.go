@@ -428,25 +428,46 @@ func (s *Server) finishAccountDeletion(ctx context.Context, store accountDeletio
 	// The step may have used up the deadline; the retry must be recorded.
 	dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer dcancel()
+	refused := step == deletionStepBillingBlocked
+	if step == "billing" {
+		// An outage does not lift an earlier refusal: support still has to act.
+		if state, err := store.LookupAccountDeletion(dctx, accountID); err == nil && state != nil && state.LastStep == deletionStepBillingBlocked {
+			step = deletionStepBillingBlocked
+		}
+	}
 	if err := store.DeferAccountDeletion(dctx, accountID, step, s.now()); err != nil {
 		slog.Warn("account deletion retry not recorded", "account_id", accountID, "error", err)
 	}
-	if step == deletionStepBillingBlocked {
+	if refused {
 		s.reportBlockedDeletion(dctx, accountID)
 	}
 }
 
 // reportBlockedDeletion opens one support ticket for a deletion that billing
 // refuses: the owner is locked out and a subscription may still run, so staff
-// have to settle it. The ticket goes with the account's data once the deletion
-// finishes.
+// have to settle it. A ticket resolved while billing still refuses is opened
+// again. It goes with the account's data once the deletion finishes.
 func (s *Server) reportBlockedDeletion(ctx context.Context, accountID string) {
 	sum := sha256.Sum256([]byte("deletion_blocked\x00" + accountID))
 	id := "tkt_del_" + hex.EncodeToString(sum[:12])
-	if _, _, err := s.store.AdminGetSupportTicket(ctx, id); err == nil {
+	now := s.now()
+	existing, _, err := s.store.AdminGetSupportTicket(ctx, id)
+	if err == nil {
+		if existing.Status != "resolved" && existing.Status != "closed" {
+			return
+		}
+		reopened, _, err := s.store.AdminPatchSupportTicket(ctx, storage.SupportAdminPatchParams{TicketID: id, Status: "open", Now: now})
+		if err != nil {
+			slog.Error("blocked account deletion ticket not reopened", "account_id", accountID, "error", err)
+			return
+		}
+		s.supportWebhook().enqueue(supportEventFor("ticket.created", reopened, "", now))
 		return
 	}
-	now := s.now()
+	if !errors.Is(err, storage.ErrNotFound) {
+		slog.Error("blocked account deletion not reported to support", "account_id", accountID, "error", err)
+		return
+	}
 	ticket := storage.SupportTicket{
 		TicketID: id, AccountID: accountID, Channel: "console_ticket", Category: "billing",
 		Subject: "Account deletion is stuck: billing refused it", Status: "open", Priority: "urgent", HandlerMode: "human_only",

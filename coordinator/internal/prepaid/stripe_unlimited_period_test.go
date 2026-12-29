@@ -250,3 +250,49 @@ func TestCloseOpenCheckoutsKeepsWalletPagesOnPause(t *testing.T) {
 		}
 	}
 }
+
+// A payment that reaches a closed account goes back; one credited before the
+// closure does not, however late or often its events come.
+func TestPaymentToAClosedAccountIsRefunded(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	send := func(evt, account, pi string) int {
+		return postStripeEvent(t, svc, *now, evt, "checkout.session.completed", periodSessionEvent(account, pi, 2900, "1")).Code
+	}
+	if code := send("evt_early", "acct_c", "pi_early"); code != http.StatusOK {
+		t.Fatalf("early payment: %d", code)
+	}
+	*now = now.Add(time.Minute)
+	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_c", ""); rec.Code != http.StatusOK {
+		t.Fatalf("close: %d %s", rec.Code, rec.Body)
+	}
+	// The webhook clock may lag behind the closure it waited for.
+	*now = now.Add(-time.Second)
+	send("evt_early", "acct_c", "pi_early")
+	send("evt_early_again", "acct_c", "pi_early")
+	if len(fake.refunds) != 0 {
+		t.Fatalf("a payment from before the closure was refunded: %v", fake.refunds)
+	}
+
+	// Stripe fails first, so the event must be retried; the retry refunds.
+	fake.failRefunds = 1
+	if code := send("evt_late", "acct_c", "pi_late"); code != http.StatusServiceUnavailable {
+		t.Fatalf("failed refund: %d, want a retry", code)
+	}
+	if code := send("evt_late", "acct_c", "pi_late"); code != http.StatusOK || len(fake.refunds) != 1 || fake.refunds[0] != "pi_late" || fake.refundKey[0] != "closed-refund:pi_late" {
+		t.Fatalf("retry: %d refunds=%v keys=%v", code, fake.refunds, fake.refundKey)
+	}
+	if rec := postStripeEvent(t, svc, *now, "evt_ref", "charge.refunded", map[string]any{"payment_intent": "pi_late", "currency": "usd", "amount_refunded": 2900}); rec.Code != http.StatusOK {
+		t.Fatalf("refund event: %d %s", rec.Code, rec.Body)
+	}
+	if bal, err := store.PrepaidBalanceFor(ctx, "acct_c"); err != nil || bal.PaidCredits != bal.SpentCredits {
+		t.Fatalf("balance %+v err=%v", bal, err)
+	}
+	if c, _, err := store.GetStripeCustomer(ctx, "acct_c"); err != nil || c.ClawbackOwedCredits != 0 {
+		t.Fatalf("the refund must not leave a debt: %+v err=%v", c, err)
+	}
+	// A late second event of the refunded payment does nothing more.
+	if code := send("evt_late_2", "acct_c", "pi_late"); code != http.StatusOK || len(fake.refunds) != 1 {
+		t.Fatalf("after the refund: %d %v", code, fake.refunds)
+	}
+}

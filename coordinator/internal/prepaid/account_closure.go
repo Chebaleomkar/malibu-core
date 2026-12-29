@@ -348,3 +348,47 @@ func (s *Service) cancelClosedSubscription(ctx context.Context, us UnlimitedCard
 	// The webhook also records this; do not depend on its delivery.
 	return s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, 0)
 }
+
+// latePaymentStore is the part of billing.Store that tells a payment credited
+// after its account was closed.
+type latePaymentStore interface {
+	LateStripePaymentFor(ctx context.Context, paymentIntentID string) (billing.LateStripePayment, error)
+}
+
+var _ latePaymentStore = (*billing.Store)(nil)
+
+// refundLatePayment gives back a payment that reached a closed account: the
+// owner can neither see nor spend it. The credit goes with the charge.refunded
+// event. An error makes Stripe send the event again.
+func (s *Service) refundLatePayment(ctx context.Context, eventID, accountID, paymentIntentID string) error {
+	ls, ok := s.store.(latePaymentStore)
+	if !ok {
+		return nil
+	}
+	late, err := ls.LateStripePaymentFor(ctx, paymentIntentID)
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("account_id", accountID).Msg("late payment lookup failed")
+		return err
+	}
+	if !late.Late {
+		return nil
+	}
+	log := s.cfg.Logger.With().Str("event_id", eventID).Str("account_id", accountID).Str("payment_intent_id", paymentIntentID).Logger()
+	if late.DebtCredits > 0 {
+		log.Error().Str("event", "late_payment_kept").Int64("debt_credits", late.DebtCredits).Msg("payment to a closed account settled a debt and was not refunded; needs operator review")
+		return nil
+	}
+	err = s.stripeClient.RefundPaymentIntent(ctx, paymentIntentID, "closed-refund:"+paymentIntentID)
+	var apiErr *stripeAPIError
+	switch {
+	case err == nil:
+		log.Warn().Str("event", "late_payment_refunded").Msg("payment to a closed account refunded")
+	case errors.As(err, &apiErr) && apiErr.Code == "charge_already_refunded":
+	case errors.As(err, &apiErr) && apiErr.Code == "charge_disputed":
+		log.Error().Str("event", "late_payment_kept").Msg("payment to a closed account is disputed and cannot be refunded; needs operator review")
+	default:
+		log.Error().Err(err).Str("event", "late_payment_refund_failed").Msg("refund of a payment to a closed account failed; stripe sends the event again")
+		return err
+	}
+	return nil
+}

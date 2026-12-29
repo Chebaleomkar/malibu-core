@@ -2,16 +2,21 @@ package router
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/notifications"
+	"github.com/augstar/macprovider-gateway/internal/storage"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
 
@@ -111,9 +116,24 @@ func TestSelfDeletionHoldsFreeOffers(t *testing.T) {
 		"/v1/promos/validate":          `{"code":"SAVE20"}`,
 		"/v1/plans/unlimited/checkout": `{"promo_code":"SAVE20"}`,
 		"/v1/affiliate/attribute":      `{"code":"FRIEND"}`,
+		"/v1/balance/stripe/checkout":  `{"amount_usd":20,"promo_code":"SAVE20"}`,
 	} {
 		if code, out := e.post(t, path, body); code != http.StatusForbidden || errCode(out) != "promo_sign_in_held" {
 			t.Fatalf("%s during the hold: %d %v", path, code, out)
+		}
+	}
+	// An unreadable hold is neither a refusal for good nor a pass.
+	for _, rename := range []string{`ALTER TABLE sign_in_hold_accounts RENAME TO hidden_holds`, `ALTER TABLE hidden_holds RENAME TO sign_in_hold_accounts`} {
+		if _, err := e.db.Exec(rename); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasSuffix(rename, "hidden_holds") {
+			if code, out := e.post(t, "/v1/promos/validate", `{"code":"SAVE20"}`); code != http.StatusServiceUnavailable {
+				t.Fatalf("unreadable hold: %d %v", code, out)
+			}
+			if srv.attributeReferralBestEffort(ctx, newID, "FRIEND", "", "test") {
+				t.Fatal("an unreadable hold must not end the referral for good")
+			}
 		}
 	}
 
@@ -349,12 +369,27 @@ func TestSelfDeletionRefusesMoreThanShown(t *testing.T) {
 		`{"unspent_balance":"504.50","blockers":[]}`,
 		`{"unspent_balance":"4.50","promo_credit":"1.00","blockers":[]}`,
 		`{"unspent_balance":"4.50","subscription_active":true,"blockers":[]}`,
+		`{"unspent_balance":"unreadable","blockers":[]}`,
 	} {
 		e.preview = preview
 		if code, out := e.deleteSelf(t, ticket); code != http.StatusConflict || errCode(out) != "account_deletion_changed" {
 			t.Fatalf("%s: %d %v", preview, code, out)
 		}
 		e.alive(t, preview)
+	}
+	// A renewal adds paid time the owner did not see.
+	withPlan := func(ends string) (int, map[string]any) {
+		return e.post(t, accountDeletionPath, fmt.Sprintf(`{"confirm":"DELETE","ticket":%q,"shown":{"unspent_balance":"4.50","subscription_active":true,"subscription_ends_utc":%q}}`, ticket, ends))
+	}
+	e.preview = `{"unspent_balance":"4.50","subscription_active":true,"subscription_ends_utc":"2027-02-20T00:00:00Z","blockers":[]}`
+	for _, seen := range []string{"", "soon", "2027-01-21T00:00:00Z"} {
+		if code, out := withPlan(seen); code != http.StatusConflict || errCode(out) != "account_deletion_changed" {
+			t.Fatalf("plan shown until %q: %d %v", seen, code, out)
+		}
+	}
+	e.alive(t, "a longer plan")
+	if !(shownLosses{UnspentBalance: "4.50", SubscriptionActive: true, SubscriptionEndsUTC: "2027-02-20T00:00:00Z"}).cover(accountDeletionPreview{UnspentBalance: "4.50", SubscriptionActive: true, SubscriptionEndsUTC: "2027-02-20T00:00:00Z"}) {
+		t.Fatal("the plan as shown must be covered")
 	}
 	// Spending some of it meanwhile is fine, and the ticket is still good.
 	e.preview = `{"unspent_balance":"4.10","blockers":[]}`
@@ -380,8 +415,27 @@ func TestSelfDeletionBlockedByBillingReachesSupport(t *testing.T) {
 	if n := e.count(t, tickets, deletionTestAccount); n != 1 {
 		t.Fatalf("support tickets: %d, want 1", n)
 	}
+	// An outage does not lift the refusal, and a ticket resolved too early
+	// comes back, but only when billing refuses again.
+	if _, err := e.db.Exec(`UPDATE support_tickets SET status = 'resolved' WHERE account_id = ?`, deletionTestAccount); err != nil {
+		t.Fatal(err)
+	}
+	open := tickets + ` AND status = 'open'`
+	e.closeStatus = http.StatusServiceUnavailable
+	e.work(t, fixedNow().Add(48*time.Hour))
+	if code, out := e.deleteSelf(t, ticket); code != http.StatusForbidden || errCode(out) != "account_deletion_needs_support" {
+		t.Fatalf("after an outage: %d %v", code, out)
+	}
+	if n := e.count(t, open, deletionTestAccount); n != 0 {
+		t.Fatal("an outage must not reopen the ticket")
+	}
+	e.closeStatus = http.StatusConflict
+	e.work(t, fixedNow().Add(60*time.Hour))
+	if n := e.count(t, open, deletionTestAccount); n != 1 {
+		t.Fatalf("open tickets after another refusal: %d, want 1", n)
+	}
 	e.closeStatus = http.StatusOK
-	e.work(t, fixedNow().Add(72*time.Hour))
+	e.work(t, fixedNow().Add(96*time.Hour))
 	if n := e.count(t, tickets, deletionTestAccount); n != 0 {
 		t.Fatal("the ticket must go once the deletion finishes")
 	}
@@ -429,4 +483,131 @@ func TestSelfDeletionTicketExpires(t *testing.T) {
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "oauth_return_to_not_allowed") {
 		t.Fatalf("an app link must not receive a deletion ticket: %d %s", rec.Code, rec.Body.String())
 	}
+}
+
+// A request that loses the race against the owner's other click must not say
+// that nothing was deleted.
+func TestSelfDeletionAnswersForAStartedDeletion(t *testing.T) {
+	e := newDeletionEnv(t)
+	if _, err := e.db.Exec(`INSERT INTO account_deletions(account_id, request_id, requested_at) VALUES(?, 'r', 1)`, deletionTestAccount); err != nil {
+		t.Fatal(err)
+	}
+	spent := deletionTicketPrefix + strings.Repeat("0", 2*deletionTicketBytes)
+	if code, out := e.deleteSelf(t, spent); code != http.StatusOK || out["status"] != "in_progress" {
+		t.Fatalf("spent ticket: %d %v", code, out)
+	}
+	if _, err := e.db.Exec(`UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE account_id = ?`, fixedNow().Format(time.RFC3339), deletionTestAccount); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := e.deleteSelf(t, spent); code != http.StatusForbidden || errCode(out) != "account_deleted" {
+		t.Fatalf("revoked key: %d %v", code, out)
+	}
+	if _, err := e.db.Exec(`ALTER TABLE account_deletions RENAME TO hidden_deletions`); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := e.deleteSelf(t, spent); code != http.StatusServiceUnavailable || errCode(out) != "account_deletion_unknown" {
+		t.Fatalf("unreadable state: %d %v", code, out)
+	}
+}
+
+// Every sign-in handler applies the hold itself.
+func TestSignInHandlersApplyTheHold(t *testing.T) {
+	now := fixedNow()
+	apple := &fakeAppleVerifier{identity: auth.AppleIdentity{Sub: "apple-1", Email: "a@gmail.com", EmailVerified: true, ExpiresAt: now.Add(time.Hour), TokenHash: []byte("token-hash-1")}}
+	mailer := &captureEmailSender{}
+	h, store, path, cfg := newTestHarnessConfig(t, nil, enableAppleAndEmailTestAuth, WithAppleVerifier(apple), WithEmailAuthSender(mailer))
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	srv := New(cfg, store, nil, WithNow(fixedNow))
+	defer srv.StopBackgroundLoops()
+	priv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, _ := signRouterEVMMessage(t, priv, "x")
+	ctx := context.Background()
+	body := func(rec *httptest.ResponseRecorder) map[string]any {
+		t.Helper()
+		out := map[string]any{}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("sign-in: %d %s", rec.Code, rec.Body)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		provider, user string
+		signIn         func()
+	}{
+		{"apple", "apple-1", func() {
+			body(postJSON(h, "/v1/auth/apple/exchange", map[string]any{"identity_token": "x.y.z", "nonce": "nonce-1"}))
+		}},
+		{"email", "person@gmail.com", func() {
+			out := body(postJSON(h, "/v1/auth/email/start", map[string]any{"email": "person@gmail.com"}))
+			body(postJSON(h, "/v1/auth/email/verify", map[string]any{"email": "person@gmail.com", "challenge_id": out["challenge_id"], "code": mailer.lastCode(t)}))
+		}},
+		{"evm", addr, func() {
+			out := body(postJSON(h, "/v1/auth/wallet/challenge", map[string]any{"chain": "evm", "address": addr}))
+			_, sig := signRouterEVMMessage(t, priv, out["message"].(string))
+			body(postJSON(h, "/v1/auth/wallet/verify", map[string]any{"chain": "evm", "address": addr, "nonce": out["nonce"], "signature": sig}))
+		}},
+	} {
+		// The deleted account that left the hold.
+		if err := store.BeginAccountDeletion(ctx, storage.AccountDeletionRequest{AccountID: goneAccount(t, store, "acct_gone_"+tc.provider), Note: "t", RequestID: "r", AuditEventID: "a_" + tc.provider, Now: now,
+			SignInHashes: srv.signInHashes([]storage.AccountIdentity{{Provider: tc.provider, ProviderUserID: tc.user}})}); err != nil {
+			t.Fatal(err)
+		}
+		tc.signIn()
+		var id, class string
+		if err := db.QueryRow(`SELECT account_id, quota_class FROM accounts JOIN account_identities USING (account_id) JOIN sign_in_hold_accounts USING (account_id) WHERE provider = ?`, tc.provider).Scan(&id, &class); err != nil || class != "prepaid" {
+			t.Fatalf("%s: account %q class %q err=%v, want it held without a free quota", tc.provider, id, class, err)
+		}
+		if ok, err := store.CanGrantWalletFreeTierWithCaps(ctx, id, now.Add(-time.Hour), nil); err != nil || ok {
+			t.Fatalf("%s: free tier during the hold: %v %v", tc.provider, ok, err)
+		}
+	}
+	// The wallet account would get the free tier without the hold.
+	if _, err := db.Exec(`DELETE FROM sign_in_hold_accounts`); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := db.QueryRow(`SELECT account_id FROM account_identities WHERE provider = 'evm'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.CanGrantWalletFreeTierWithCaps(ctx, id, now.Add(-time.Hour), nil); err != nil || !ok {
+		t.Fatalf("free tier after the hold: %v %v", ok, err)
+	}
+}
+
+// A seller account that is already deleted keeps its rows, but the owner must
+// not be told that it is still there.
+func TestSelfDeletionNamesOnlyAnOpenSellerAccount(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	priv, _ := secp256k1.GeneratePrivateKey()
+	addr, nonce, sig := e.signedChallenge(t, priv)
+	_, out := e.do(t, http.MethodPost, "/v1/seller/auth/keys", "", map[string]any{"address": addr, "nonce": nonce, "signature": sig})
+	id, _ := out["seller_account_id"].(string)
+	ctx := context.Background()
+	if open, err := e.srv.walletSellerOpen(ctx, id); err != nil || !open {
+		t.Fatalf("seller %q: open=%v err=%v", id, open, err)
+	}
+	if err := e.srv.store.(accountDeletionStore).BeginAccountDeletion(ctx, storage.AccountDeletionRequest{AccountID: id, WalletSeller: true, Note: "t", RequestID: "r", AuditEventID: "a", Now: fixedNow()}); err != nil {
+		t.Fatal(err)
+	}
+	if open, err := e.srv.walletSellerOpen(ctx, id); err != nil || open {
+		t.Fatalf("deleted seller: open=%v err=%v", open, err)
+	}
+}
+
+func goneAccount(t *testing.T, store *sqlite.Store, id string) string {
+	t.Helper()
+	if err := store.CreateSignupAccount(context.Background(),
+		storage.Account{AccountID: id, Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: fixedNow().Add(-24 * time.Hour)},
+		storage.AccountIdentity{AccountID: id, Provider: "github", ProviderUserID: id, CreatedAt: fixedNow()},
+		storage.SignupEvent{EventID: "signup_" + id, AccountID: id, Provider: "github", CreatedAt: fixedNow()}); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
