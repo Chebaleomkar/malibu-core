@@ -3,6 +3,7 @@ package prepaid
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,8 +24,8 @@ const (
 
 // unlimitedPeriodWallets maps the wallet the buyer picked to the payment
 // methods its Checkout allows. The price and the charge are always USD, but the
-// buyer pays Alipay in USD only and WeChat Pay in CNY or SGD only on this
-// account, so one currency view never shows both. WeChat Pay needs
+// buyer sees Alipay in USD and WeChat Pay in a local currency, so one currency
+// view never shows both. WeChat Pay needs
 // Stripe's local pricing, which offers CNY to buyers in China; Alipay stays
 // allowed there because Stripe refuses a USD session with WeChat Pay alone.
 var unlimitedPeriodWallets = map[string][]string{
@@ -32,10 +33,9 @@ var unlimitedPeriodWallets = map[string][]string{
 	"wechat_pay": {"wechat_pay", "alipay"},
 }
 
-// unlimitedPeriodStore is the part of billing.Store that sells a period.
+// unlimitedPeriodStore is the part of billing.Store that prices a period.
 type unlimitedPeriodStore interface {
 	QuoteUnlimitedPeriod(ctx context.Context, accountID string, agents int, now time.Time) (int, int64, error)
-	SubscribeUnlimitedAgents(ctx context.Context, accountID string, agents int, idempotencyKey string, now time.Time) (billing.UnlimitedStatus, error)
 }
 
 var _ unlimitedPeriodStore = (*billing.Store)(nil)
@@ -44,7 +44,7 @@ var _ unlimitedPeriodStore = (*billing.Store)(nil)
 // of the same page.
 func unlimitedPeriodReturnURL(balanceURL, outcome string) string {
 	base, _, _ := strings.Cut(balanceURL, "?")
-	return base + "?plan=unlimited&checkout=" + outcome
+	return base + "?plan=unlimited&checkout=" + outcome + "&payment=wallet"
 }
 
 // quoteUnlimitedPeriod returns the seats and price of the period the account
@@ -56,9 +56,15 @@ func (s *Service) quoteUnlimitedPeriod(ctx context.Context, w http.ResponseWrite
 		return 0, 0, false
 	}
 	seats, price, err := ps.QuoteUnlimitedPeriod(ctx, accountID, seats, s.now().UTC())
+	var short *billing.UnlimitedPaymentShortError
 	switch {
 	case err == nil:
 		return seats, price, true
+	case errors.Is(err, billing.ErrUnlimitedWalletUnavailable):
+		writeError(w, http.StatusConflict, "invalid_request_error", "mode_unavailable", "Paying for the Unlimited plan by Alipay or WeChat Pay is not available")
+	case errors.As(err, &short):
+		cents := (short.ShortCredits + 9_999) / 10_000
+		writeError(w, http.StatusConflict, "invalid_request_error", "balance_owed", fmt.Sprintf("This account owes $%d.%02d, which a payment settles first. Top up at least that amount, then buy the plan", cents/100, cents%100))
 	case errors.Is(err, billing.ErrPlanInvalidInput):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_seats", "seats must be between 1 and "+strconv.Itoa(billing.UnlimitedMaxAgents))
 	case errors.Is(err, billing.ErrUnlimitedNotRenewableYet):
@@ -76,39 +82,40 @@ func (s *Service) quoteUnlimitedPeriod(ctx context.Context, w http.ResponseWrite
 	return 0, 0, false
 }
 
-// activatePaidUnlimitedPeriod buys the Unlimited period a credited payment was
-// made for. Both events of a payment call it, and Stripe repeats them; the
-// payment is the idempotency key, so one payment buys one period. An error
-// asks Stripe to send the event again.
-func (s *Service) activatePaidUnlimitedPeriod(ctx context.Context, metadata map[string]string, accountID, paymentIntentID string, credits int64) error {
+// paidUnlimitedSeats returns the seats of the Unlimited period a payment was
+// made for, 0 for an ordinary top-up or a payment that does not cover them.
+func (s *Service) paidUnlimitedSeats(metadata map[string]string, accountID, paymentIntentID string, credits int64) int {
 	if strings.TrimSpace(metadata[stripePlanMetadataKey]) != billing.UnlimitedTier {
-		return nil
-	}
-	log := s.cfg.Logger.With().Str("account_id", accountID).Str("payment_intent_id", paymentIntentID).Logger()
-	ps, ok := s.store.(unlimitedPeriodStore)
-	if !ok {
-		return errors.New("prepaid: store cannot activate an unlimited period")
+		return 0
 	}
 	seats, err := strconv.Atoi(strings.TrimSpace(metadata[stripePlanSeatsMetadataKey]))
 	if err != nil || seats < 1 || seats > billing.UnlimitedMaxAgents || credits < billing.UnlimitedPriceFor(seats) {
-		log.Error().Int64("credits", credits).Msg("unlimited period payment does not match its plan; kept as balance")
-		return nil
+		s.logUnlimitedPeriodKept(accountID, paymentIntentID, "payment does not match its plan")
+		return 0
 	}
-	_, err = ps.SubscribeUnlimitedAgents(ctx, accountID, seats, "stripe-period:"+paymentIntentID, s.now().UTC())
+	return seats
+}
+
+// logUnlimitedPeriodResult logs what a payment for a period bought. Only the
+// event that credited the payment has a result.
+func (s *Service) logUnlimitedPeriodResult(accountID, paymentIntentID string, seats int, res billing.StripeDepositResult) {
 	switch {
-	case err == nil:
-		log.Info().Int("seats", seats).Msg("unlimited period activated by one-time payment")
-		return nil
-	case errors.Is(err, billing.ErrPlanInsufficientDeposit),
-		errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive),
-		errors.Is(err, billing.ErrUnlimitedNotRenewableYet),
-		errors.Is(err, billing.ErrUnlimitedSalesClosed),
-		errors.Is(err, billing.ErrUnlimitedSoldOut),
-		errors.Is(err, billing.ErrPlanIdempotencyConflict),
-		errors.Is(err, billing.ErrPlanInvalidInput):
-		log.Error().Err(err).Msg("unlimited period not activated after payment; kept as balance")
-		return nil
+	case seats == 0 || res.AlreadyProcessed || res.AlreadyCredited:
+	case res.UnlimitedRefusal != nil:
+		s.logUnlimitedPeriodKept(accountID, paymentIntentID, res.UnlimitedRefusal.Error())
 	default:
-		return err
+		s.cfg.Logger.Info().Str("event", "unlimited_period_activated").Str("account_id", accountID).Str("payment_intent_id", paymentIntentID).Int("seats", seats).Msg("unlimited period bought by one-time payment")
+	}
+}
+
+func (s *Service) logUnlimitedPeriodKept(accountID, paymentIntentID, reason string) {
+	s.cfg.Logger.Error().Str("event", "unlimited_period_not_activated").Str("severity", "WARN").Str("account_id", accountID).Str("payment_intent_id", paymentIntentID).Str("reason", reason).Msg("payment for an unlimited period kept as balance")
+}
+
+// warnNonUSDPeriod logs a paid Unlimited period in another currency: it is not
+// credited, so the buyer has paid for nothing.
+func (s *Service) warnNonUSDPeriod(metadata map[string]string, eventID, currency string, paid bool) {
+	if paid && metadata[stripePlanMetadataKey] != "" && !strings.EqualFold(currency, "usd") {
+		s.cfg.Logger.Error().Str("event", "unlimited_period_wrong_currency").Str("severity", "ERROR").Str("event_id", eventID).Str("account_id", metadata["account_id"]).Str("currency", currency).Msg("paid unlimited period is not in USD and was not credited")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
 
 // UnlimitedEndingPeriodsPath mounts the read-only internal query the gateway
@@ -13,7 +14,7 @@ const UnlimitedEndingPeriodsPath = "/internal/plans/unlimited/ending-periods"
 
 const (
 	defaultEndingWithinMinutes = 3 * 24 * 60
-	maxEndingWithinMinutes     = 7 * 24 * 60
+	maxEndingWithinMinutes     = int(billing.PlanRenewalWindow / time.Minute)
 )
 
 // NewUnlimitedEndingHandler serves GET /internal/plans/unlimited/ending-periods

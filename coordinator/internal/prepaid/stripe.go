@@ -899,6 +899,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
 			return
 		}
+		s.warnNonUSDPeriod(obj.Metadata, event.ID, obj.Currency, obj.PaymentStatus == "paid")
 		if obj.PaymentStatus != "paid" || strings.ToLower(obj.Currency) != "usd" || obj.AmountTotal <= 0 || strings.TrimSpace(obj.PaymentIntent) == "" {
 			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
 			return
@@ -910,6 +911,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		s.warnUnmarkedTopUp(obj.Metadata, event.ID, event.Type, accountID)
 		credits := obj.AmountTotal * 10_000
+		seats := s.paidUnlimitedSeats(obj.Metadata, accountID, obj.PaymentIntent, credits)
 		res, err := ss.CreditStripeDeposit(r.Context(), billing.StripeDepositInput{
 			EventID:           event.ID,
 			EventType:         event.Type,
@@ -921,6 +923,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			AmountCredits:     credits,
 			PromoCode:         strings.TrimSpace(obj.Metadata["promo_code"]),
 			ReservationID:     topUpReservationID(obj.Metadata),
+			UnlimitedSeats:    seats,
 		}, now)
 		if errors.Is(err, billing.ErrStripeCustomerMismatch) {
 			s.cfg.Logger.Warn().Str("event_id", event.ID).Str("account_id", accountID).Msg("stripe webhook customer mismatch rejected")
@@ -936,11 +939,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			s.cfg.Logger.Info().Str("event_id", event.ID).Str("account_id", accountID).Str("payment_intent_id", obj.PaymentIntent).Int64("credits", credits).Int64("net_paid", res.NetPaidCredits).Msg("stripe checkout deposit credited")
 			s.noteDisputedCard(r.Context(), ss, accountID, obj.PaymentIntent)
 		}
-		if err := s.activatePaidUnlimitedPeriod(r.Context(), obj.Metadata, accountID, obj.PaymentIntent, credits); err != nil {
-			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Str("account_id", accountID).Msg("unlimited period activation failed; requesting retry")
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not activate the plan; retry shortly")
-			return
-		}
+		s.logUnlimitedPeriodResult(accountID, obj.PaymentIntent, seats, res)
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "credited": !res.AlreadyProcessed && !res.AlreadyCredited})
 
 	case "payment_intent.succeeded":
@@ -991,6 +990,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		credits := obj.AmountReceived * 10_000
+		seats := s.paidUnlimitedSeats(obj.Metadata, accountID, obj.ID, credits)
 		res, err := ss.CreditStripeDeposit(r.Context(), billing.StripeDepositInput{
 			EventID:           event.ID,
 			EventType:         event.Type,
@@ -1006,6 +1006,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			CardFingerprint:   fingerprint,
 			PromoCode:         promoCode,
 			ReservationID:     topUpReservationID(obj.Metadata),
+			UnlimitedSeats:    seats,
 		}, now)
 		if errors.Is(err, billing.ErrStripeCustomerMismatch) {
 			s.cfg.Logger.Warn().Str("event_id", event.ID).Str("account_id", accountID).Msg("stripe payment_intent customer mismatch rejected")
@@ -1020,11 +1021,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		if !res.AlreadyProcessed && !res.AlreadyCredited {
 			s.cfg.Logger.Info().Str("event_id", event.ID).Str("account_id", accountID).Str("payment_intent_id", obj.ID).Str("source", source).Int64("credits", credits).Msg("stripe payment_intent credited")
 		}
-		if err := s.activatePaidUnlimitedPeriod(r.Context(), obj.Metadata, accountID, obj.ID, credits); err != nil {
-			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Str("account_id", accountID).Msg("unlimited period activation failed; requesting retry")
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not activate the plan; retry shortly")
-			return
-		}
+		s.logUnlimitedPeriodResult(accountID, obj.ID, seats, res)
 		// The checkout event may have credited the payment before its card was
 		// known.
 		if !res.AlreadyProcessed && (!res.AlreadyCredited || fingerprint != "") {

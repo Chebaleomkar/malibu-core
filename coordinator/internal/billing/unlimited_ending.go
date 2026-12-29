@@ -24,14 +24,14 @@ type UnlimitedEndingPeriod struct {
 
 // ListUnlimitedEndingPeriods returns, by ascending id above afterID, the
 // periods bought from balance that end within the window and have no later
-// period or card subscription behind them. It is empty while sales are closed,
-// since nobody could renew.
+// period or card subscription behind them. It is empty while sales are closed or
+// the wallet payment is off, since the reminder offers it.
 func (s *Store) ListUnlimitedEndingPeriods(ctx context.Context, within time.Duration, afterID int64, limit int, now time.Time) ([]UnlimitedEndingPeriod, error) {
 	if within <= 0 || within > maxUnlimitedEndingWindow || afterID < 0 || limit < 1 || limit > maxUnlimitedEndingLimit {
 		return nil, ErrPlanInvalidInput
 	}
 	out := []UnlimitedEndingPeriod{}
-	if !s.unlimitedPlanConfig().SalesEnabled {
+	if cfg := s.unlimitedPlanConfig(); !cfg.SalesEnabled || !cfg.WalletEnabled {
 		return out, nil
 	}
 	nowMs := now.UTC().UnixMilli()

@@ -3868,6 +3868,8 @@ var gatewayPermanentCodes = map[string]bool{
 	"invalid_seats":        true,
 	"plan_already_active":  true,
 	"plan_sold_out":        true,
+	"mode_unavailable":     true,
+	"balance_owed":         true,
 	"plan_sales_closed":    true,
 	"allowance_exhausted":  true,
 	"routed_backend_error": true,

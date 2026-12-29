@@ -192,6 +192,8 @@ func TestStripeCheckoutRelaysRefusals(t *testing.T) {
 		{http.StatusConflict, "idempotency_key_reused", "Idempotency-Key was already used for another top-up; send a new one"},
 		{http.StatusConflict, "plan_already_active", "The Unlimited plan is already active; it can be renewed within 7 days of the end of the period"},
 		{http.StatusConflict, "plan_sold_out", "The Unlimited plan is at capacity; try again later"},
+		{http.StatusConflict, "mode_unavailable", "Paying for the Unlimited plan by Alipay or WeChat Pay is not available"},
+		{http.StatusConflict, "balance_owed", "This account owes $9.67, which a payment settles first. Top up at least that amount, then buy the plan"},
 		{http.StatusServiceUnavailable, "plan_sales_closed", "Unlimited plan sales are paused"},
 		{http.StatusBadRequest, "invalid_seats", "seats must be between 1 and 19"},
 	} {

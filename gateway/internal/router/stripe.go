@@ -201,7 +201,7 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 	case status == http.StatusForbidden && code == "stripe_account_frozen":
 		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card payments are suspended while this account is under payment review")
 	case status == http.StatusBadRequest && code == "invalid_seats",
-		status == http.StatusConflict && (code == "plan_already_active" || code == "plan_sold_out"):
+		status == http.StatusConflict && (code == "plan_already_active" || code == "plan_sold_out" || code == "mode_unavailable" || code == "balance_owed"):
 		writeError(w, status, "invalid_request_error", code, coordinatorErrorMessage(payload, "The Unlimited plan cannot be bought now"))
 	case status == http.StatusServiceUnavailable && code == "plan_sales_closed":
 		writeError(w, status, "server_error", code, "Unlimited plan sales are paused")

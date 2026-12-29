@@ -165,6 +165,9 @@ func (r *UnlimitedNudgeRunner) SetPrimaryLookup(fn TrialRecipientLookup) {
 	r.primaryLookup = fn
 }
 
+// PollInterval is the time between two polls.
+func (r *UnlimitedNudgeRunner) PollInterval() time.Duration { return r.mail.poll }
+
 // SetWriteGuard installs an optional write guard checked around every
 // DB-mutating notification operation so replication fencing can drain cleanly.
 func (r *UnlimitedNudgeRunner) SetWriteGuard(fn WriteGuardFunc) {

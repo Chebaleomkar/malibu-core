@@ -16,7 +16,7 @@ import (
 func TestUnlimitedEndingPeriods(t *testing.T) {
 	store := openTestBillingStore(t)
 	cfg := config.DefaultUnlimitedPlanConfig()
-	cfg.SalesEnabled = true
+	cfg.SalesEnabled, cfg.WalletEnabled = true, true
 	store.SetUnlimitedPlanConfig(cfg)
 	start := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	ctx := context.Background()
@@ -64,5 +64,10 @@ func TestUnlimitedEndingPeriods(t *testing.T) {
 	store.SetUnlimitedPlanConfig(cfg)
 	if _, got := get("", "tok"); len(got) != 0 {
 		t.Fatalf("sales closed: %+v", got)
+	}
+	cfg.SalesEnabled, cfg.WalletEnabled = true, false
+	store.SetUnlimitedPlanConfig(cfg)
+	if _, got := get("", "tok"); len(got) != 0 {
+		t.Fatalf("wallet payment off: %+v", got)
 	}
 }

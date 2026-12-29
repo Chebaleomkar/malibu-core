@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
 func postPeriodCheckout(svc *Service, account, body string) *httptest.ResponseRecorder {
@@ -48,7 +49,7 @@ func TestUnlimitedPeriodWalletPayment(t *testing.T) {
 		"metadata[activate_plan]":                      "unlimited",
 		"payment_intent_data[metadata][activate_plan]": "unlimited",
 		"payment_intent_data[metadata][plan_seats]":    "2",
-		"success_url":                                  "https://malibu.tech/console/balance/?plan=unlimited&checkout=success",
+		"success_url":                                  "https://malibu.tech/console/balance/?plan=unlimited&checkout=success&payment=wallet",
 	} {
 		if got := form.Get(k); got != want {
 			t.Errorf("form %s = %q, want %q", k, got, want)
@@ -144,8 +145,14 @@ func TestUnlimitedPeriodRefundEndsThePlan(t *testing.T) {
 	if st.Active || bal.StripeBlocked() || bal.RawUSDCAvailable() != 0 {
 		t.Fatalf("after refund: active=%v blocked=%v balance=%d", st.Active, bal.StripeBlocked(), bal.RawUSDCAvailable())
 	}
-	// The payment event again must not bring the refunded plan back.
-	postStripeEvent(t, svc, *now, "evt_1", "checkout.session.completed", periodSessionEvent("acct_r", "pi_r", 2900, "1"))
+	// Neither the same event nor the other one of the payment brings it back,
+	// even with new money on the balance.
+	if _, err := store.CreditStripeDeposit(context.Background(), billing.StripeDepositInput{EventID: "evt_new", EventType: "t", PaymentIntentID: "pi_new", AccountID: "acct_r", StripeCustomerID: "cus_acct_r", AmountCredits: 29_000_000}, *now); err != nil {
+		t.Fatal(err)
+	}
+	ev := periodSessionEvent("acct_r", "pi_r", 2900, "1")
+	postStripeEvent(t, svc, *now, "evt_1", "checkout.session.completed", ev)
+	postStripeEvent(t, svc, *now, "evt_2", "payment_intent.succeeded", map[string]any{"id": "pi_r", "customer": "cus_acct_r", "currency": "usd", "amount_received": 2900, "metadata": ev["metadata"]})
 	if st, _ = store.GetUnlimitedStatus(context.Background(), "acct_r", *now); st.Active {
 		t.Fatal("refunded plan came back")
 	}
@@ -176,5 +183,70 @@ func TestUnlimitedPeriodCheckoutBodies(t *testing.T) {
 	}
 	if rec := postPeriodCheckout(svc, "acct_b", `{"plan":"unlimited","wallet":"alipay"}`); rec.Code != http.StatusCreated {
 		t.Fatalf("wallet payment during a pause: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestUnlimitedPeriodWalletSwitch(t *testing.T) {
+	svc, store, _, now := newUnlimitedTestService(t)
+	set := func(wallet, revocation bool) {
+		cfg := config.DefaultUnlimitedPlanConfig()
+		cfg.SalesEnabled, cfg.WalletEnabled, cfg.RevocationEnabled = true, wallet, revocation
+		store.SetUnlimitedPlanConfig(cfg)
+	}
+	for _, on := range [][2]bool{{false, true}, {true, false}} {
+		set(on[0], on[1])
+		if rec := postPeriodCheckout(svc, "acct_s", `{"plan":"unlimited","wallet":"alipay"}`); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "mode_unavailable") {
+			t.Fatalf("wallet=%v revocation=%v: %d %s", on[0], on[1], rec.Code, rec.Body)
+		}
+		if spec, err := store.UnlimitedPlanCatalogEntry(context.Background(), *now); err != nil || spec.WalletEnabled {
+			t.Fatalf("catalog offers the wallet payment: %+v err=%v", spec, err)
+		}
+	}
+	// A page opened before the switch went off is still honoured when paid.
+	set(false, true)
+	postStripeEvent(t, svc, *now, "evt_late", "checkout.session.completed", periodSessionEvent("acct_s", "pi_late", 2900, "1"))
+	if st, err := store.GetUnlimitedStatus(context.Background(), "acct_s", *now); err != nil || !st.Active {
+		t.Fatalf("paid period after switch off: %+v err=%v", st, err)
+	}
+}
+
+// One Idempotency-Key names one wallet and seat count.
+func TestUnlimitedPeriodIdempotencyKeyReuse(t *testing.T) {
+	svc, _, _, _ := newUnlimitedTestService(t)
+	post := func(body string) int {
+		req := httptest.NewRequest(http.MethodPost, Prefix+"stripe/checkout", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer gw-secret")
+		req.Header.Set(AccountIDHeader, "acct_k")
+		req.Header.Set("Idempotency-Key", "key-0001")
+		rec := httptest.NewRecorder()
+		svc.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := post(`{"plan":"unlimited","wallet":"alipay"}`); code != http.StatusCreated {
+		t.Fatalf("first: %d", code)
+	}
+	for _, body := range []string{`{"plan":"unlimited","wallet":"wechat_pay"}`, `{"plan":"unlimited","wallet":"alipay","seats":2}`, `{"amount_usd":29}`} {
+		if code := post(body); code != http.StatusConflict {
+			t.Errorf("%s: %d", body, code)
+		}
+	}
+}
+
+// The card pause closes card pages only; closing the account closes all.
+func TestCloseOpenCheckoutsKeepsWalletPagesOnPause(t *testing.T) {
+	svc, store, fake, _ := newPauseService(t)
+	fake.page("cs_card", "cus_1", "acct_1", "payment", "open")
+	fake.page("cs_wallet", "cus_1", "acct_1", "payment", "open")
+	fake.pages["cs_wallet"].plan = "unlimited"
+	for _, step := range []struct {
+		cardsOnly bool
+		wallet    string
+	}{{true, "open"}, {false, "expired"}} {
+		if err := svc.closeOpenCheckouts(context.Background(), store, "acct_1", "cus_1", step.cardsOnly); err != nil {
+			t.Fatal(err)
+		}
+		if fake.pages["cs_card"].status != "expired" || fake.pages["cs_wallet"].status != step.wallet {
+			t.Fatalf("cardsOnly=%v: card %s, wallet %s", step.cardsOnly, fake.pages["cs_card"].status, fake.pages["cs_wallet"].status)
+		}
 	}
 }

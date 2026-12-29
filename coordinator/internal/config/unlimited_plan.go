@@ -85,6 +85,12 @@ type UnlimitedPlanConfig struct {
 	TrialEnabled bool `yaml:"trial_enabled"`
 	// AnnualEnabled gates the annual card price. Default false.
 	AnnualEnabled bool `yaml:"annual_enabled"`
+	// WalletEnabled gates the one-time Alipay and WeChat Pay payment for a
+	// 30-day period, its Console buttons (through the catalog) and the renewal
+	// reminder. Turn it on once every Coordinator and gateway runs a version
+	// that knows it. A payment already made still buys its period when it is
+	// off. Default false.
+	WalletEnabled bool `yaml:"wallet_enabled"`
 }
 
 // DefaultUnlimitedPlanConfig returns the default Unlimited Plan configuration

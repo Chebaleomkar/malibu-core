@@ -120,7 +120,7 @@ func (s *Service) noteCardPaymentFailed(ctx context.Context, ss StripeStore, eve
 	}
 	s.cfg.Logger.Warn().Str("event", "card_payments_paused").Str("account_id", accountID).Str("until_utc", paused.Until.Format(time.RFC3339)).Msg("card checkouts paused after failed card payments")
 	for try := 1; ; try++ {
-		if err = s.closeOpenCheckouts(ctx, ss, accountID, ch.Customer); err == nil || try == cardPauseTries {
+		if err = s.closeOpenCheckouts(ctx, ss, accountID, ch.Customer, true); err == nil || try == cardPauseTries {
 			break
 		}
 	}
@@ -135,7 +135,7 @@ func (s *Service) noteCardPaymentFailed(ctx context.Context, ss StripeStore, eve
 
 // closeOpenCheckouts ends every open Checkout page of the account, top-up and
 // Unlimited alike. A page that was just paid stays paid.
-func (s *Service) closeOpenCheckouts(ctx context.Context, ss StripeStore, accountID, customerID string) error {
+func (s *Service) closeOpenCheckouts(ctx context.Context, ss StripeStore, accountID, customerID string, cardsOnly bool) error {
 	if customerID == "" {
 		cust, ok, err := ss.GetStripeCustomer(ctx, accountID)
 		if err != nil || !ok {
@@ -148,6 +148,9 @@ func (s *Service) closeOpenCheckouts(ctx context.Context, ss StripeStore, accoun
 		return err
 	}
 	for _, sess := range open {
+		if cardsOnly && sess.Metadata[stripePlanMetadataKey] != "" {
+			continue // a wallet payment takes no card
+		}
 		if sess.Metadata["account_id"] == accountID {
 			err = errors.Join(err, s.closeCheckout(ctx, ss, sess.ID))
 		}

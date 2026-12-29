@@ -393,6 +393,7 @@ type UnlimitedPlanSpec struct {
 	SoldOut                   bool     `json:"sold_out"`
 	TrialEnabled              bool     `json:"trial_enabled"`
 	AnnualEnabled             bool     `json:"annual_enabled"`
+	WalletEnabled             bool     `json:"wallet_enabled"`
 }
 
 // UnlimitedStatus is an account's Unlimited Plan state.
@@ -2027,6 +2028,7 @@ func (s *Store) UnlimitedPlanCatalogEntry(ctx context.Context, now time.Time) (U
 	spec.SalesEnabled = cfg.SalesEnabled
 	spec.TrialEnabled = cfg.TrialEnabled
 	spec.AnnualEnabled = cfg.AnnualEnabled
+	spec.WalletEnabled = cfg.WalletEnabled && cfg.RevocationEnabled
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -2161,7 +2163,6 @@ func (s *Store) SubscribeUnlimitedAgents(ctx context.Context, accountID string, 
 		now = time.Now().UTC()
 	}
 	nowUTC := now.UTC()
-	nowMs := nowUTC.UnixMilli()
 	cfg := s.unlimitedPlanConfig()
 
 	var out UnlimitedStatus
@@ -2192,44 +2193,7 @@ SELECT EXISTS(SELECT 1 FROM plan_idempotency_keys WHERE account_id = ? AND idemp
 				return ErrPlanIdempotencyConflict
 			}
 		}
-		next, err := nextUnlimitedBalancePeriodTx(ctx, conn, cfg, accountID, agents, nowMs)
-		if err != nil {
-			return err
-		}
-		eventType, startMs, endMs, agents := next.eventType, next.startMs, next.endMs, next.agents
-		price := UnlimitedPriceFor(agents)
-
-		bal, _, eligible, err := eligiblePlanBalanceTx(ctx, conn, accountID)
-		if err != nil {
-			return fmt.Errorf("unlimited plan: balance: %w", err)
-		}
-		if bal.StripeBlocked() || eligible < price {
-			return ErrPlanInsufficientDeposit
-		}
-		model := unlimitedCoveredModel(cfg)
-		if err := resetUnlimitedTrialCarryoverTx(ctx, conn, accountID, startMs, nowMs); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, `
-INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, period_start_ms, period_end_ms, idempotency_key, created_at_utc)
-VALUES (?, 'unlimited', ?, ?, ?, ?, ?, ?, ?, ?)`,
-			accountID, eventType, model, price, agents, startMs, endMs, idempotencyKey,
-			nowUTC.Format(time.RFC3339Nano)); err != nil {
-			return fmt.Errorf("unlimited plan: insert fee charge: %w", err)
-		}
-		// Monotonic MAX floor (19 > 12): recorded after insert succeeds in this tx.
-		if agents > unlimitedLegacyMaxAgents {
-			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedMultiSeat); err != nil {
-				return fmt.Errorf("unlimited plan: record billing compat floor: %w", err)
-			}
-		} else if agents > 1 || NormalizeModelKey(model) != NormalizeModelKey(UnlimitedModel) {
-			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedAgents); err != nil {
-				return fmt.Errorf("unlimited plan: record billing compat floor: %w", err)
-			}
-		}
-		// Consume any crypto headroom matched to this spend so card-funded fees
-		// cannot inflate seller-eligible crypto headroom.
-		if _, err := debitCryptoHeadroomTx(ctx, conn, accountID, price); err != nil {
+		if err := buyUnlimitedPeriodTx(ctx, conn, cfg, accountID, agents, idempotencyKey, nowUTC); err != nil {
 			return err
 		}
 		st, err := unlimitedStatusTx(ctx, conn, cfg, accountID, nowUTC)
@@ -2240,6 +2204,60 @@ VALUES (?, 'unlimited', ?, ?, ?, ?, ?, ?, ?, ?)`,
 		return UnlimitedStatus{}, err
 	}
 	return out, nil
+}
+
+// buyUnlimitedPeriodTx charges the balance for the next period of the account.
+// It writes nothing when it returns a refusal (isUnlimitedRefusal).
+func buyUnlimitedPeriodTx(ctx context.Context, conn *sql.Conn, cfg config.UnlimitedPlanConfig, accountID string, agents int, idempotencyKey string, now time.Time) error {
+	nowMs := now.UnixMilli()
+	next, err := nextUnlimitedBalancePeriodTx(ctx, conn, cfg, accountID, agents, nowMs)
+	if err != nil {
+		return err
+	}
+	price := UnlimitedPriceFor(next.agents)
+	bal, _, eligible, err := eligiblePlanBalanceTx(ctx, conn, accountID)
+	if err != nil {
+		return fmt.Errorf("unlimited plan: balance: %w", err)
+	}
+	if bal.StripeBlocked() || eligible < price {
+		return ErrPlanInsufficientDeposit
+	}
+	model := unlimitedCoveredModel(cfg)
+	if err := resetUnlimitedTrialCarryoverTx(ctx, conn, accountID, next.startMs, nowMs); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `
+INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, period_start_ms, period_end_ms, idempotency_key, created_at_utc)
+VALUES (?, 'unlimited', ?, ?, ?, ?, ?, ?, ?, ?)`,
+		accountID, next.eventType, model, price, next.agents, next.startMs, next.endMs, idempotencyKey,
+		now.Format(time.RFC3339Nano)); err != nil {
+		return fmt.Errorf("unlimited plan: insert fee charge: %w", err)
+	}
+	// Monotonic MAX floor (19 > 12): recorded after insert succeeds in this tx.
+	if next.agents > unlimitedLegacyMaxAgents {
+		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedMultiSeat); err != nil {
+			return fmt.Errorf("unlimited plan: record billing compat floor: %w", err)
+		}
+	} else if next.agents > 1 || NormalizeModelKey(model) != NormalizeModelKey(UnlimitedModel) {
+		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedAgents); err != nil {
+			return fmt.Errorf("unlimited plan: record billing compat floor: %w", err)
+		}
+	}
+	// Consume any crypto headroom matched to this spend so card-funded fees
+	// cannot inflate seller-eligible crypto headroom.
+	_, err = debitCryptoHeadroomTx(ctx, conn, accountID, price)
+	return err
+}
+
+// isUnlimitedRefusal reports whether err is a rule that stops the purchase of a
+// period, rather than a failure worth another try.
+func isUnlimitedRefusal(err error) bool {
+	for _, refusal := range []error{ErrPlanInsufficientDeposit, ErrUnlimitedStripeSubscriptionActive, ErrUnlimitedNotRenewableYet, ErrUnlimitedSalesClosed, ErrUnlimitedSoldOut, ErrPlanInvalidInput} {
+		if errors.Is(err, refusal) {
+			return true
+		}
+	}
+	return false
 }
 
 // unlimitedBalancePeriod is the period a purchase from balance would add.
@@ -2299,19 +2317,55 @@ SELECT agents FROM plan_fee_charges
 	return next, nil
 }
 
-// QuoteUnlimitedPeriod returns the agent count and price of the period that
-// SubscribeUnlimitedAgents would sell now, or the error it would refuse with
-// for any reason other than the balance. It changes nothing.
+// ErrUnlimitedWalletUnavailable refuses a wallet payment while
+// unlimited_plan.wallet_enabled is off, or revocation is: a refund could not
+// end the period then.
+var ErrUnlimitedWalletUnavailable = errors.New("plans: unlimited wallet payment is not available")
+
+// UnlimitedPaymentShortError refuses a wallet payment that could not buy the
+// period, because part of it would go to what the account already owes.
+type UnlimitedPaymentShortError struct{ ShortCredits int64 }
+
+func (e *UnlimitedPaymentShortError) Error() string {
+	return fmt.Sprintf("plans: payment would leave %d credits short of the unlimited period", e.ShortCredits)
+}
+
+// QuoteUnlimitedPeriod returns the agent count and price of the period that a
+// wallet payment of that price would buy now, or the reason it would buy none.
+// It changes nothing.
 func (s *Store) QuoteUnlimitedPeriod(ctx context.Context, accountID string, agents int, now time.Time) (int, int64, error) {
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" || agents < 0 || agents > UnlimitedMaxAgents {
 		return 0, 0, ErrPlanInvalidInput
 	}
-	next, err := nextUnlimitedBalancePeriodTx(ctx, s.db, s.unlimitedPlanConfig(), accountID, agents, now.UTC().UnixMilli())
+	cfg := s.unlimitedPlanConfig()
+	if !cfg.WalletEnabled || !cfg.RevocationEnabled {
+		return 0, 0, ErrUnlimitedWalletUnavailable
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, 0, fmt.Errorf("unlimited plan: begin quote: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	next, err := nextUnlimitedBalancePeriodTx(ctx, tx, cfg, accountID, agents, now.UTC().UnixMilli())
 	if err != nil {
 		return 0, 0, err
 	}
-	return next.agents, UnlimitedPriceFor(next.agents), nil
+	price := UnlimitedPriceFor(next.agents)
+	bal, err := prepaidBalance(ctx, tx, accountID)
+	if err != nil {
+		return 0, 0, fmt.Errorf("unlimited plan: quote balance: %w", err)
+	}
+	_, consumed, err := committedPlanCreditsTx(ctx, tx, accountID)
+	if err != nil {
+		return 0, 0, err
+	}
+	// The payment first settles a clawback, as CreditStripeDeposit does.
+	paid := bal.PaidCredits + price - bal.StripeClawbackOwed
+	if short := price - min(paid-consumed, paid-bal.SpentCredits-bal.HeldCredits); short > 0 {
+		return 0, 0, &UnlimitedPaymentShortError{ShortCredits: short}
+	}
+	return next.agents, price, nil
 }
 
 // RevokeUnlimitedInput asks to end an account's Unlimited Plan early.

@@ -211,7 +211,7 @@ func (s *Server) runUnlimitedMail(ctx context.Context, name string, build func(n
 		return s.lookupUnlimitedTrialRecipient(ctx, accountID, true)
 	})
 	runner.SetWriteGuard(s.EnterBackgroundWriter)
-	slog.Info(name+" poller started", "dry_run", cfg.DryRun)
+	slog.Info(name+" poller started", "dry_run", cfg.DryRun, "poll", runner.PollInterval())
 	runner.Run(ctx)
 }
 
