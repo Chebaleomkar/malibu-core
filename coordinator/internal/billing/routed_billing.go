@@ -970,11 +970,18 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		// Malibu Pass: evaluated only when Unlimited Plan did not cover the
 		// request (and never for video/allowance/overflow holds).
 		var passAdmit PassAdmit
+		passFallback := false
 		if !unlimitedApplied && !paygOverflow && in.VideoPricingMode == "" && in.Funding != RoutedFundingAllowance {
 			var perr error
 			passAdmit, perr = admitPassCheckTx(ctx, conn, s.PassPlanConfig(), in.AccountID, in.Model, in.NormalizedModel, in.Now)
 			if perr != nil {
 				return perr
+			}
+			if passAdmit.PaygFallback {
+				passFallback = true
+				// Only prepaid PAYG credits (never stake allowance) fund a Pass
+				// fallback, matching Unlimited's payg_overflow behavior.
+				in.Funding = RoutedFundingPrepaid
 			}
 		}
 		passApplied := passAdmit.Applied
@@ -1368,9 +1375,9 @@ INSERT INTO routed_holds (
 			offlineEligible = true
 			unlimitedOfflineUnits = unlimited.OfflineUnits
 			unlimitedInputWeightPPM = max(unlimitedCfg.FairUseInputWeightPPM, 0)
-		} else if prepaidLane && chosenFunding == RoutedFundingPrepaid && !paygOverflow && !passApplied {
-			// An overflow hold is never offline-eligible: offline admission
-			// must not learn a covered model as a prepaid one.
+		} else if prepaidLane && chosenFunding == RoutedFundingPrepaid && !paygOverflow && !passApplied && !passFallback {
+			// An overflow or Pass fallback hold is never offline-eligible:
+			// offline admission must not learn a covered model as a prepaid one.
 			prepaidAvailableAfter = max(prepaidBal.USDCAvailable()-max(effectiveBound-promoBound, 0), 0)
 			if s.routedLateAdmitEnabled.Load() && routedOfflineEligibleShape(prepaidBal, unlimitedApplied, in.Model) {
 				usdcFree, err := routedOfflineUSDCFreeTx(ctx, conn, in.AccountID, prepaidBal)
@@ -1807,7 +1814,7 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 				return ErrRoutedLateAdmitNotEligible
 			case perr != nil:
 				return perr
-			case passAdmit.Applied:
+			case passAdmit.Applied, passAdmit.PaygFallback:
 				outcome = RoutedLateAdmitOutcomeNotEligible
 				return ErrRoutedLateAdmitNotEligible
 			}

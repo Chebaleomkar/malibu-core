@@ -203,6 +203,7 @@ func (e *PassPaceError) Unwrap() error { return ErrPassSlowLanePaced }
 // PassAdmit describes a coordinator admit decision under Malibu Pass.
 type PassAdmit struct {
 	Applied            bool
+	PaygFallback       bool
 	Tier               string
 	MaxConcurrentSlots int
 	RPMLimit           int
@@ -259,6 +260,8 @@ type PassPlanCatalogTier struct {
 	PriceCents      int64  `json:"price_cents"`
 	SalesEnabled    bool   `json:"sales_enabled"`
 	WaitlistEnabled bool   `json:"waitlist_enabled"`
+	SeatsTotal      int    `json:"seats_total"`
+	SeatsLeft       int    `json:"seats_left"`
 	SoldOut         bool   `json:"sold_out"`
 }
 
@@ -489,8 +492,12 @@ SELECT COALESCE(SUM(fair_use_units), 0), COALESCE(SUM(requests), 0)
 }
 
 // admitPassCheckTx evaluates Malibu Pass eligibility, hard monthly cap,
-// day-1 ramp, nested rolling 1h/24h/7d caps, and exact replica-safe
-// concurrency ceiling inside the caller's BEGIN IMMEDIATE transaction.
+// silent slow-lane pacing, day-1 ramp, nested rolling 1h/24h/7d caps, and
+// exact replica-safe concurrency ceiling inside the caller's BEGIN IMMEDIATE
+// transaction. When payg_fallback is enabled, any usage cap or pacing pause
+// returns PassAdmit{PaygFallback: true}, nil so the caller bills normal
+// prepaid PAYG credits (never stake allowance or offline prepaid); concurrent
+// slot limits (ErrPassSlotsBusy) remain enforced.
 func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanConfig, accountID, model, normalizedModel string, now time.Time) (PassAdmit, error) {
 	if !isPassCoveredModelFor(cfg, model, normalizedModel) {
 		return PassAdmit{}, nil
@@ -556,19 +563,23 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 		}
 		if saturatingAddInt64(periodUnits, openProvisionalUnits) >= tierCfg.UnitsPerPeriod {
 			if sub.PaygFallback {
-				return PassAdmit{}, nil
+				return PassAdmit{PaygFallback: true}, nil
 			}
 			return PassAdmit{}, ErrPassPeriodCapReached
 		}
 	}
 
-	// 1b. Silent slow-lane rolling-1h cap when pacing is active.
+	// 1b. Silent slow-lane rolling-1h cap when pacing is active (opt-in PAYG
+	// fallback bypasses the pause and falls through to normal prepaid billing).
 	if pacingActive && paceCapUnits > 0 {
 		units, _, err := sumPassUsageTx(ctx, conn, accountID, curBucket-passHourMs, curBucket)
 		if err != nil {
 			return PassAdmit{}, err
 		}
 		if saturatingAddInt64(units, openProvisionalUnits) >= paceCapUnits {
+			if sub.PaygFallback {
+				return PassAdmit{PaygFallback: true}, nil
+			}
 			return PassAdmit{}, &PassPaceError{Tier: paceTier, RetryAfter: time.Minute}
 		}
 	}
@@ -581,6 +592,9 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 			return PassAdmit{}, err
 		}
 		if saturatingAddInt64(day1Units, openProvisionalUnits) >= tierCfg.Day1UnitsCap {
+			if sub.PaygFallback {
+				return PassAdmit{PaygFallback: true}, nil
+			}
 			retry := time.Duration((sub.FirstPeriodStartMs+passDayMs)-nowMs) * time.Millisecond
 			if retry < time.Second {
 				retry = time.Second
@@ -608,6 +622,9 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 			return PassAdmit{}, err
 		}
 		if saturatingAddInt64(units, openProvisionalUnits) >= w.capUnits {
+			if sub.PaygFallback {
+				return PassAdmit{PaygFallback: true}, nil
+			}
 			return PassAdmit{}, &PassCapError{Window: w.name, RetryAfter: w.retry}
 		}
 	}
@@ -661,7 +678,7 @@ DELETE FROM pass_usage_hourly
 	return nil
 }
 
-// PassPlanCatalogEntry returns the public catalog entry with live sold-out flags.
+// PassPlanCatalogEntry returns the public catalog entry with live seat counts and sold-out flags.
 func (s *Store) PassPlanCatalogEntry(ctx context.Context, now time.Time) (PassPlanCatalogEntry, error) {
 	cfg := s.PassPlanConfig()
 	nowMs := utcNow(now).UnixMilli()
@@ -683,11 +700,15 @@ func (s *Store) PassPlanCatalogEntry(ctx context.Context, now time.Time) (PassPl
 		if err != nil {
 			return PassPlanCatalogEntry{}, err
 		}
+		seatsTotal := max(item.cfg.MaxActiveSubscribers, 0)
+		seatsLeft := max(seatsTotal-n, 0)
 		entry.Tiers = append(entry.Tiers, PassPlanCatalogTier{
 			Tier:            item.name,
 			PriceCents:      item.cfg.PriceCents,
 			SalesEnabled:    cfg.SalesEnabled,
 			WaitlistEnabled: cfg.WaitlistEnabled,
+			SeatsTotal:      seatsTotal,
+			SeatsLeft:       seatsLeft,
 			SoldOut:         n >= item.cfg.MaxActiveSubscribers,
 		})
 	}
@@ -703,8 +724,8 @@ func (s *Store) PassPlanCatalogStaticEntry() PassPlanCatalogEntry {
 		SalesEnabled:    cfg.SalesEnabled,
 		WaitlistEnabled: cfg.WaitlistEnabled,
 		Tiers: []PassPlanCatalogTier{
-			{Tier: PassTierStandard, PriceCents: cfg.Tiers.Pass.PriceCents, SalesEnabled: cfg.SalesEnabled, WaitlistEnabled: cfg.WaitlistEnabled, SoldOut: true},
-			{Tier: PassTierPlus, PriceCents: cfg.Tiers.PassPlus.PriceCents, SalesEnabled: cfg.SalesEnabled, WaitlistEnabled: cfg.WaitlistEnabled, SoldOut: true},
+			{Tier: PassTierStandard, PriceCents: cfg.Tiers.Pass.PriceCents, SalesEnabled: cfg.SalesEnabled, WaitlistEnabled: cfg.WaitlistEnabled, SeatsTotal: max(cfg.Tiers.Pass.MaxActiveSubscribers, 0), SeatsLeft: 0, SoldOut: true},
+			{Tier: PassTierPlus, PriceCents: cfg.Tiers.PassPlus.PriceCents, SalesEnabled: cfg.SalesEnabled, WaitlistEnabled: cfg.WaitlistEnabled, SeatsTotal: max(cfg.Tiers.PassPlus.MaxActiveSubscribers, 0), SeatsLeft: 0, SoldOut: true},
 		},
 	}
 }
@@ -822,7 +843,9 @@ SELECT id, account_id, tier, stripe_subscription_id, stripe_customer_id, status,
 	return row, true, nil
 }
 
-// SetPassPaygFallback toggles opt-in PAYG fallback after the monthly hard stop.
+// SetPassPaygFallback toggles opt-in PAYG fallback when a Pass monthly,
+// day-1, rolling (1h/24h/7d), or slow-lane pacing cap is reached. Concurrent
+// slot limits remain enforced.
 func (s *Store) SetPassPaygFallback(ctx context.Context, accountID string, enabled bool, now time.Time) (PassStatus, error) {
 	accountID = unlimTrim(accountID)
 	if !unlimitedAccountIDPattern.MatchString(accountID) {
