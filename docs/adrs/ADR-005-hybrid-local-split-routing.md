@@ -19,7 +19,7 @@ Server-side per-request pass-through is not implemented. If offered later, it mu
 ## Billing, Stickiness, and Opt-In Invariant
 
 - **Billing:** `malibu` lane bills Malibu; `byok` lane bills the user's provider account.
-- **Stickiness:** Opaque SHA-256 conversation digest (`x-conversation-id`, `previous_response_id`, or system + first user turn) in a bounded LRU with a 5-minute TTL (`DEFAULT_HYBRID_CACHE_TTL_MS`). Active `byok` pins stay on `byok`; active `malibu` pins stay warm unless thinking, `high`/`xhigh` reasoning, flagship Opus/Pro, or score hysteresis escalates.
+- **Stickiness:** Opaque SHA-256 conversation digest (`x-conversation-id`, Codex 0.131+ `thread-id`, `previous_response_id`, or system + first user turn) in a bounded LRU with a 5-minute TTL (`DEFAULT_HYBRID_CACHE_TTL_MS`). Active `byok` pins stay on `byok`; active `malibu` pins stay warm unless thinking, `high`/`xhigh` reasoning, flagship Opus/Pro, or score hysteresis escalates.
 - **Provider-bound artifacts:** `thinking` blocks with `signature`, `redacted_thinking`, `previous_response_id`, and `reasoning.encrypted_content` stay pinned to `byok`.
 - **Usage ledger:** `~/.config/malibu/hybrid-usage.jsonl` (`0600` in `0700` dir) stores only aggregate token counts, model names, reasons, and approximate list-price estimates (not billing truth).
 - **Opt-in default:** `sdk/js/src/proxy.ts` (`malibu proxy` without `--hybrid`) stays unchanged per [ADR-004](ADR-004-unbypassable-guards.md). `malibu proxy --hybrid` refuses `--hardware-only`, and `malibu connect --hybrid` supports `claude-code` and `codex` only (refuses `--tee`).

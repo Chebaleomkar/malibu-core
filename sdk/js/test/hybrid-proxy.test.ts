@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import { HYBRID_LANE_HEADER, HYBRID_MODEL_HEADER, HYBRID_REASON_HEADER, startHybridProxy } from "../src/hybrid-proxy.js";
-import { HybridUsageStore } from "../src/hybrid-router.js";
+import { HybridStickinessStore, HybridUsageStore } from "../src/hybrid-router.js";
 
 const MALIBU_KEY = "mp_test_malibu_secret_111";
 const ANTHROPIC_KEY = "sk-ant-test-byok-secret-222";
@@ -185,5 +185,99 @@ describe("hybrid-proxy integration", () => {
     try { proxy = await startHybridProxy({ host: "::1", port: 0, usageStore: null }); } catch { return; }
     closers.push(proxy.close);
     assert.equal((await fetch(`${proxy.url}/healthz`)).status, 200);
+  });
+});
+
+// Request shape of Codex rust-v0.180.0: base instructions and permissions are developer items, and the
+// first user item is AGENTS.md plus environment context, identical for every session in a repo.
+const codexBody = (question: string, extra: Record<string, unknown> = {}) => {
+  const message = (role: string, ...texts: string[]) => ({ type: "message", role, content: texts.map((text) => ({ type: "input_text", text })) });
+  return {
+    model: "gpt-5",
+    store: false,
+    include: ["reasoning.encrypted_content"],
+    reasoning: { effort: "low" },
+    input: [
+      message("developer", "You are Codex."),
+      message("developer", "<permissions instructions>workspace-write</permissions instructions>"),
+      message("user", "# AGENTS.md instructions for /repo\nRun the tests.", "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"),
+      message("user", question),
+    ],
+    ...extra,
+  };
+};
+const HIGH_EFFORT = { reasoning: { effort: "high" } };
+
+describe("hybrid-proxy conversation pins", () => {
+  const setup = async (stickiness?: HybridStickinessStore) => {
+    const upstream = await startMock((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "r1", usage: { input_tokens: 10, output_tokens: 1 } }));
+    });
+    const proxy = await startHybridProxy({ port: 0, malibuBaseURL: upstream.url, malibuApiKey: MALIBU_KEY, anthropicBaseURL: upstream.url, anthropicApiKey: ANTHROPIC_KEY, openaiBaseURL: upstream.url, openaiApiKey: OPENAI_KEY, usageStore: null, stickiness });
+    closers.push(upstream.close, proxy.close);
+    const send = (body: unknown, headers: Record<string, string | string[]> = {}, path = "/v1/responses") =>
+      new Promise<[number | undefined, unknown, unknown]>((resolve, reject) => {
+        const req = httpRequest(`${proxy.url}${path}`, { method: "POST", headers: { "content-type": "application/json", ...headers } }, (res) => {
+          res.resume();
+          res.on("end", () => resolve([res.statusCode, res.headers[HYBRID_LANE_HEADER.toLowerCase()], res.headers[HYBRID_REASON_HEADER.toLowerCase()]]));
+        });
+        req.on("error", reject);
+        req.end(JSON.stringify(body));
+      });
+    return { proxy, send };
+  };
+
+  it("gives each Codex thread its own pin and keeps it across turns", async () => {
+    const { send } = await setup();
+    const parent = { "session-id": "s1", "thread-id": "s1" };
+    const subagent = { "session-id": "s1", "thread-id": "t2" };
+    const other = { "session-id": "s3", "thread-id": "s3" };
+    assert.deepEqual(await send(codexBody("redesign the scheduler", HIGH_EFFORT), parent), [200, "byok", "escalation_reasoning_high"]);
+    assert.deepEqual(await send(codexBody("fix a typo"), other), [200, "malibu", "cold_start_malibu"]);
+    assert.deepEqual(await send(codexBody("list the files"), subagent), [200, "malibu", "cold_start_malibu"]);
+    assert.deepEqual(await send(codexBody("fix a typo", { model: "gpt-5-mini" }), { "thread-id": "s4" }), [200, "malibu", "fast_slot_offload"]);
+    assert.deepEqual(await send(codexBody("now a small follow-up"), parent), [200, "byok", "sticky_byok_cache"]);
+    assert.deepEqual(await send(codexBody("another typo"), other), [200, "malibu", "sticky_malibu_cache"]);
+  });
+
+  it("falls back to the prompt prefix without a usable thread id", async () => {
+    for (const blank of ["", "   "]) {
+      const { send } = await setup();
+      await send(codexBody("redesign the scheduler", HIGH_EFFORT), { "thread-id": blank });
+      assert.deepEqual(await send(codexBody("fix a typo")), [200, "byok", "sticky_byok_cache"]);
+      const otherRepo = { model: "gpt-5", reasoning: { effort: "low" }, input: [{ type: "message", role: "user", content: "another repo" }] };
+      assert.deepEqual(await send(otherRepo, { "thread-id": blank }), [200, "malibu", "cold_start_malibu"]);
+    }
+  });
+
+  it("accepts long and repeated thread ids", async () => {
+    const long = "x".repeat(8000);
+    for (const [id, other] of [[`${long}1`, `${long}2`], [["a", "b"], ["a", "c"]]] as const) {
+      const { send } = await setup();
+      assert.deepEqual(await send(codexBody("redesign the scheduler", HIGH_EFFORT), { "thread-id": id as string | string[] }), [200, "byok", "escalation_reasoning_high"]);
+      assert.deepEqual(await send(codexBody("small follow-up"), { "thread-id": id as string | string[] }), [200, "byok", "sticky_byok_cache"]);
+      assert.deepEqual(await send(codexBody("fix a typo"), { "thread-id": other as string | string[] }), [200, "malibu", "cold_start_malibu"]);
+    }
+  });
+
+  it("prefers x-conversation-id over the thread id", async () => {
+    const { send } = await setup();
+    await send(codexBody("redesign the scheduler", HIGH_EFFORT), { "x-conversation-id": "c1", "thread-id": "t1" });
+    assert.deepEqual(await send(codexBody("small follow-up"), { "x-conversation-id": "c1", "thread-id": "t2" }), [200, "byok", "sticky_byok_cache"]);
+  });
+
+  it("keeps the pin store bounded across many threads", async () => {
+    const { proxy, send } = await setup(new HybridStickinessStore(4));
+    for (let i = 0; i < 12; i++) await send(codexBody("fix a typo"), { "thread-id": `t${i}` });
+    const stats = (await (await fetch(`${proxy.url}/_malibu/hybrid/stats`)).json()) as { stickinessEntries: number };
+    assert.equal(stats.stickinessEntries, 4);
+  });
+
+  it("leaves Claude Code requests keyed by system prompt and first user turn", async () => {
+    const { send } = await setup();
+    const body = { model: "claude-sonnet-4-5", max_tokens: 64, system: "You are a Claude agent.", messages: [{ role: "user", content: "explain quicksort" }] };
+    await send({ ...body, thinking: { type: "enabled", budget_tokens: 2048 } }, { "x-claude-code-session-id": "a" }, "/v1/messages");
+    assert.deepEqual(await send(body, { "x-claude-code-session-id": "b" }, "/v1/messages"), [200, "byok", "sticky_byok_cache"]);
   });
 });
