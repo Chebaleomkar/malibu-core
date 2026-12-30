@@ -278,7 +278,7 @@ func TestStartRemovesRetiredSeller(t *testing.T) {
 		t.Parallel()
 		dir, _, cmd := start(t, rolePrimary, "seller", "", true)
 		seller, _ := writeSellerFiles(t, dir)
-		if out, err := cmd.CombinedOutput(); err == nil || len(left(t, dir)) != len(seller) {
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "invalid replication options") || len(left(t, dir)) != len(seller) {
 			t.Fatalf("%v, left %v\n%s", err, left(t, dir), out)
 		}
 	})

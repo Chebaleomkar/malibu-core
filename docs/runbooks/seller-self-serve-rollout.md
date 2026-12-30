@@ -283,8 +283,8 @@ the sellers it held when replication stopped, with their encrypted vendor keys.
   them, on a primary and on a standby. Check `retired_seller_files` on **both**
   gateways. Do not merge that compose change before the owner of the service approved
   the removal: the next deploy, whoever makes it, removes the files.
-  Update `PROD_CANONICAL_SHA256` in the same PR (`deploy/tee/README.md`, "Prod file
-  changes").
+  Update `PROD_CANONICAL_SHA256` and `STANDBY_CANONICAL_SHA256` in the same PR
+  (`scripts/check_tee_compose.py --print-expected prod-hash` and `standby-hash`).
 - A start removes the database, its SQLite side files and the replication files next
   to it. Anything else, such as `seller-market.db.bak` or
   `seller-market.db.handover`, a link or a folder, stays and stays listed: it may
