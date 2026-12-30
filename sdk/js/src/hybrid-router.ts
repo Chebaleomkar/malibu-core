@@ -213,7 +213,8 @@ export function deriveConversationKey(input: {
   body: Record<string, unknown>;
   headers?: Record<string, string | string[] | undefined>;
 }): string {
-  const headerId = getHeader(input.headers, "x-conversation-id");
+  // Codex 0.131+ sends thread-id: one per session or subagent, kept on resume. Its session-id is shared with subagents.
+  const headerId = getHeader(input.headers, "x-conversation-id") ?? getHeader(input.headers, "thread-id");
   if (headerId) return sha256Hex(`hdr:${headerId}`);
   const prevResp = input.body.previous_response_id;
   if (typeof prevResp === "string" && prevResp.trim() !== "") return sha256Hex(`resp:${prevResp.trim()}`);
