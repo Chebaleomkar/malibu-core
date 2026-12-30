@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.218 (2026-12-29, account deletion by the owner)
+**Version:** 0.9.219 (2026-12-30, remove a retired seller database)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.219 (2026-12-30):** The files of a retired seller database can be removed without access to the machine. `MACPROVIDER_GATEWAY_REPLICATION_REMOVE_RETIRED_DATABASES=seller` makes every start, as a primary or a standby, remove `seller-market.db` and its side files for good, before any database is opened. It is off by default. The gateway refuses to start with it unless `seller` is in `MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES`, the marketplace is off, and the path belongs to no database in use; `-check` removes nothing. `GET /admin/replication/status` lists what is left on disk in `retired_seller_files`, in every role with replication on: `[]` means none. The field is missing while the marketplace is on.
 
 **Change log v0.9.218 (2026-12-29):** New `SPEC-006-R047` and §5.16a: an owner can delete their account in the Console after proving a fresh sign-in (`GET`/`POST /v1/account/deletion` and its wallet and email proof routes). An API key alone never deletes. New error codes `account_deletion_unknown`, `deletion_sign_in_required`, `deletion_wallet_mismatch`, `account_deleted`, `account_deletion_changed`, `account_deletion_needs_support` and `promo_sign_in_held`. A deletion that billing refuses after the account is shut, a staff one included, opens an urgent support ticket. After any deletion, staff ones included, a sign-in of the deleted account opens accounts without free offers for 30 days. Additive tables `account_deletion_tickets`, `deleted_sign_in_holds` and `sign_in_hold_accounts`. §5.16 item 4: a deletion also cleans the database of a seller marketplace that is switched off.
 

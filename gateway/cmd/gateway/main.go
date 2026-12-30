@@ -154,7 +154,13 @@ func main() {
 			slog.Error("invalid replication options", "error", err)
 			os.Exit(1)
 		}
-		if repl.Auto && len(repl.RetireDatabases) > 0 {
+		repl.RetiredSellerPath = cfg.RetiredSellerDBPath()
+		if repl.RemoveRetiredSeller {
+			if err := checkRetiredSellerPath(repl.RetiredSellerPath, localDatabases(&cfg)); err != nil {
+				slog.Error("invalid replication options", "env", envRemoveRetired, "error", err)
+				os.Exit(1)
+			}
+		} else if repl.Auto && len(repl.RetireDatabases) > 0 {
 			slog.Warn("replication: retired database files are preserved on disk; remove stale files/sidecars before re-enabling a retired database", "retired", repl.RetireDatabases)
 		}
 	}
@@ -176,6 +182,10 @@ func main() {
 		}
 		repl.Role = role
 		slog.Info("replication: automatic role", "role", role)
+	}
+	if repl.RemoveRetiredSeller && !*checkOnly {
+		// On both roles, before anything opens a database.
+		removeRetiredSeller(repl.RetiredSellerPath)
 	}
 	if repl.Role == roleStandby {
 		// A standby never opens the store (that would migrate the copy),
@@ -541,7 +551,8 @@ func main() {
 				}
 				return wipeDemotedPrimaryDBs(localDatabases(&cfg))
 			},
-			TriggerShutdown: stop,
+			TriggerShutdown:    stop,
+			RetiredSellerFiles: func() *[]string { return retiredSellerFiles(repl.RetiredSellerPath) },
 		}
 		if repl.Auto {
 			peer, err := newPeerChecker(repl)

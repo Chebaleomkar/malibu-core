@@ -859,6 +859,48 @@ class ProdComposeTest(unittest.TestCase):
         )
         self.assertTrue(any("MALIBU_SELLER_EGRESS_PROXY_URL" in e for e in fallback_errs), fallback_errs)
 
+    def test_prod_and_standby_validate_remove_retired_env(self) -> None:
+        key, retire = ctc.REMOVE_RETIRED_ENV_NAME, ctc.RETIRE_DATABASES_ENV_NAME
+
+        def check(edit_prod, edit_standby) -> tuple[list[str], list[str]]:
+            prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+            st_doc, st_text, prod_doc2, staging_doc2, st_phala = self._load_standby()
+            edit_prod(prod_doc["services"])
+            edit_prod(prod_doc2["services"])
+            edit_standby(st_doc["services"])
+            prod = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+            standby = ctc.check_standby(st_doc, st_text, prod_doc2, staging_doc2, st_phala, require_pinned=True)
+            return [e for e in prod if key in e], [e for e in standby if key in e]
+
+        def put(value, service="gateway", retired="seller"):
+            def edit(services) -> None:
+                services[service]["environment"][key] = value
+                services["gateway"]["environment"][retire] = retired
+
+            return edit
+
+        self.assertEqual(check(lambda s: None, lambda s: None), ([], []))
+        self.assertEqual(check(put("seller"), put("seller")), ([], []))
+        for value in ("", "gateway", "seller,gateway", "seller ", "true", True, None):
+            with self.subTest(value=value):
+                prod, standby = check(put(value), put(value))
+                self.assertTrue(any("must be the string 'seller'" in e for e in prod), prod)
+                self.assertTrue(any("must be the string 'seller'" in e for e in standby), standby)
+        prod, standby = check(put("seller", retired="analytics"), put("seller", retired="analytics"))
+        self.assertTrue(any("needs 'seller' in" in e for e in prod), prod)
+        self.assertTrue(any("needs 'seller' in" in e for e in standby), standby)
+        prod, _ = check(put("seller", service="db-import"), lambda s: None)
+        self.assertTrue(any("db-import: must not receive" in e for e in prod), prod)
+        _, standby = check(put("seller"), lambda s: None)
+        self.assertTrue(any("must match docker-compose.prod.yaml" in e for e in standby), standby)
+
+        def as_list(services) -> None:
+            env = services["gateway"]["environment"]
+            services["gateway"]["environment"] = [f"{k}={v}" for k, v in env.items()] + [f"{key}=seller", f"{key}=x"]
+
+        prod, _ = check(as_list, lambda s: None)
+        self.assertTrue(any("must be the string 'seller'" in e for e in prod), prod)
+
     def test_prod_and_standby_validate_retire_databases_env(self) -> None:
         env_key = ctc.RETIRE_DATABASES_ENV_NAME
         valid_values = ("seller", "seller,analytics", "seller, analytics")

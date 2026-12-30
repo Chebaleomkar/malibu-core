@@ -263,6 +263,8 @@ as before. The Console revokes its key on Sign out with
 The gateway keeps `seller-market.db` and still removes deleted accounts from it
 (SPEC-006 §5.16 item 4). The copy on the standby is no longer updated, so it keeps
 the sellers it held when replication stopped, with their encrypted vendor keys.
+- `retired_seller_files` in `GET /admin/replication/status` lists the files that are
+  still on that gateway, `[]` when there are none.
 - With the release that lets owners delete their account, remove the copy on the
   standby (`seller-market.db` and its side files): deletions on the primary do not
   reach it. This cannot be undone, so the owner of the service approves it first.
@@ -274,3 +276,11 @@ the sellers it held when replication stopped, with their encrypted vendor keys.
   start.
 - If it stays off for good, remove `seller-market.db` and its side files on both
   gateways, after the payouts owed to sellers are done. This cannot be undone.
+- To remove the files on a gateway that you cannot log in to, set
+  `MACPROVIDER_GATEWAY_REPLICATION_REMOVE_RETIRED_DATABASES: "seller"` next to
+  `..._RETIRE_DATABASES` in the compose files and deploy it. Every start then removes
+  them, on a primary and on a standby. Check `retired_seller_files` on **both**
+  gateways. Do not merge that compose change before the owner of the service approved
+  the removal: the next deploy, whoever makes it, removes the files.
+- Take the setting out again before the marketplace is switched on: the gateway does
+  not start with both.

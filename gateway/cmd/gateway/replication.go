@@ -54,7 +54,7 @@ const (
 	// envRetireDatabases lists non-main databases explicitly retired during a
 	// rolling config change. Retired database files/sidecars are preserved on
 	// disk; in auto mode operators must remove stale files for a retired
-	// database before re-enabling it.
+	// database before re-enabling it, or have envRemoveRetired do that.
 	envRetireDatabases = "MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES"
 
 	roleOff     = ""
@@ -98,6 +98,10 @@ type replicationOptions struct {
 	PrevSeed        []byte
 	Interval        time.Duration
 	RetireDatabases []string
+	// RemoveRetiredSeller: a start removes the files at RetiredSellerPath.
+	// main sets the path; it is "" while the marketplace is on.
+	RemoveRetiredSeller bool
+	RetiredSellerPath   string
 }
 
 var replicaDBNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
@@ -340,7 +344,7 @@ func resolveReplicationOptions(getenv func(string) string) (replicationOptions, 
 		for _, k := range []string{
 			envPeerListen, envPeerURL, envPeerKeySeed, envPeerKeySeedPrevious,
 			envPeerKeySeedFile, envPeerKeySeedPreviousFile, envReplicationInterval,
-			envStandbyListen, envCaddyDataDir, envRetireDatabases,
+			envStandbyListen, envCaddyDataDir, envRetireDatabases, envRemoveRetired,
 		} {
 			if get(k) != "" {
 				return replicationOptions{}, fmt.Errorf("%s is set but %s is not", k, envReplicationRole)
@@ -408,6 +412,9 @@ func resolveReplicationOptions(getenv func(string) string) (replicationOptions, 
 		return replicationOptions{}, err
 	}
 	o.RetireDatabases = retired
+	if o.RemoveRetiredSeller, err = resolveRemoveRetired(getenv(envRemoveRetired), retired); err != nil {
+		return replicationOptions{}, err
+	}
 	if o.Role == rolePrimary {
 		if get(envPeerURL) != "" {
 			return replicationOptions{}, fmt.Errorf("%s is for a standby only", envPeerURL)
