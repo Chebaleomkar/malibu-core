@@ -203,6 +203,7 @@ func (e *PassPaceError) Unwrap() error { return ErrPassSlowLanePaced }
 // PassAdmit describes a coordinator admit decision under Malibu Pass.
 type PassAdmit struct {
 	Applied            bool
+	PaygFallback       bool
 	Tier               string
 	MaxConcurrentSlots int
 	RPMLimit           int
@@ -494,8 +495,9 @@ SELECT COALESCE(SUM(fair_use_units), 0), COALESCE(SUM(requests), 0)
 // silent slow-lane pacing, day-1 ramp, nested rolling 1h/24h/7d caps, and
 // exact replica-safe concurrency ceiling inside the caller's BEGIN IMMEDIATE
 // transaction. When payg_fallback is enabled, any usage cap or pacing pause
-// falls through cleanly (PassAdmit{}, nil) to normal prepaid PAYG billing;
-// concurrent slot limits (ErrPassSlotsBusy) remain enforced.
+// returns PassAdmit{PaygFallback: true}, nil so the caller bills normal
+// prepaid PAYG credits (never stake allowance or offline prepaid); concurrent
+// slot limits (ErrPassSlotsBusy) remain enforced.
 func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanConfig, accountID, model, normalizedModel string, now time.Time) (PassAdmit, error) {
 	if !isPassCoveredModelFor(cfg, model, normalizedModel) {
 		return PassAdmit{}, nil
@@ -561,7 +563,7 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 		}
 		if saturatingAddInt64(periodUnits, openProvisionalUnits) >= tierCfg.UnitsPerPeriod {
 			if sub.PaygFallback {
-				return PassAdmit{}, nil
+				return PassAdmit{PaygFallback: true}, nil
 			}
 			return PassAdmit{}, ErrPassPeriodCapReached
 		}
@@ -576,7 +578,7 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 		}
 		if saturatingAddInt64(units, openProvisionalUnits) >= paceCapUnits {
 			if sub.PaygFallback {
-				return PassAdmit{}, nil
+				return PassAdmit{PaygFallback: true}, nil
 			}
 			return PassAdmit{}, &PassPaceError{Tier: paceTier, RetryAfter: time.Minute}
 		}
@@ -591,7 +593,7 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 		}
 		if saturatingAddInt64(day1Units, openProvisionalUnits) >= tierCfg.Day1UnitsCap {
 			if sub.PaygFallback {
-				return PassAdmit{}, nil
+				return PassAdmit{PaygFallback: true}, nil
 			}
 			retry := time.Duration((sub.FirstPeriodStartMs+passDayMs)-nowMs) * time.Millisecond
 			if retry < time.Second {
@@ -621,7 +623,7 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 		}
 		if saturatingAddInt64(units, openProvisionalUnits) >= w.capUnits {
 			if sub.PaygFallback {
-				return PassAdmit{}, nil
+				return PassAdmit{PaygFallback: true}, nil
 			}
 			return PassAdmit{}, &PassCapError{Window: w.name, RetryAfter: w.retry}
 		}

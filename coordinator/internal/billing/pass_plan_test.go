@@ -626,7 +626,9 @@ func TestPassPaygFallbackCapsPacingAndSlots(t *testing.T) {
 				c := zeroedCaps()
 				c.Tiers.Pass.Day1UnitsCap = 500
 				store.SetPassPlanConfig(c)
-				_, _, _ = store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, now)
+				if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, now); err != nil {
+					t.Fatalf("clear pace: %v", err)
+				}
 			},
 			wantErr: func(err error) bool {
 				var ce *PassCapError
@@ -642,7 +644,9 @@ func TestPassPaygFallbackCapsPacingAndSlots(t *testing.T) {
 				c.Tiers.Pass.Rolling24hUnitsCap = 500
 				c.Tiers.Pass.Rolling7dUnitsCap = 0
 				store.SetPassPlanConfig(c)
-				_, _, _ = store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, now)
+				if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, now); err != nil {
+					t.Fatalf("clear pace: %v", err)
+				}
 			},
 			wantErr: func(err error) bool {
 				var ce *PassCapError
@@ -716,9 +720,21 @@ func TestPassPaygFallbackCapsPacingAndSlots(t *testing.T) {
 		})
 	}
 
-	// Seed prepaid credits; payg_fallback=true falls through to normal PAYG
-	// billing and does NOT increment pass_usage_hourly.
+	// Seed prepaid credits and enable late-admit; payg_fallback=true falls
+	// through to normal prepaid PAYG billing (never offline-eligible, never
+	// stake allowance) and does NOT increment pass_usage_hourly.
+	store.SetRoutedLateAdmitEnabled(true)
 	seedAdditionalPrepaidDeposit(t, store, acct, "nonce_pfb_1", 100_000, now)
+	day := now.Format("2006-01-02")
+	stamp := now.Format(time.RFC3339Nano)
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO allowance_refresh_runs VALUES (?, 0, 0, 0, 'test', 0, 0, 0, 0, 1, ?)`, day, stamp); err != nil {
+		t.Fatalf("seed allowance run: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO allowance_grants (account_id, day, github_user_id, stake_units, raw_credits, granted_credits, created_at_utc)
+VALUES (?, ?, 1, 1, 100000, 100000, ?)`, acct, day, stamp); err != nil {
+		t.Fatalf("seed allowance grant: %v", err)
+	}
 	beforeUsage := passUsageUnits()
 	for _, tc := range cases {
 		t.Run("enabled_charged_payg_"+tc.name, func(t *testing.T) {
@@ -731,8 +747,8 @@ func TestPassPaygFallbackCapsPacingAndSlots(t *testing.T) {
 			if err != nil {
 				t.Fatalf("admit payg fallback: %v", err)
 			}
-			if hold.PassApplied || hold.Funding != RoutedFundingPrepaid || hold.BoundCredits <= 0 {
-				t.Fatalf("expected prepaid PAYG hold, got %+v", hold)
+			if hold.PassApplied || hold.Funding != RoutedFundingPrepaid || hold.BoundCredits <= 0 || hold.OfflineEligible {
+				t.Fatalf("expected non-offline-eligible prepaid PAYG hold, got %+v", hold)
 			}
 			charge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
 				HoldID:           hold.HoldID,
@@ -759,6 +775,38 @@ func TestPassPaygFallbackCapsPacingAndSlots(t *testing.T) {
 			}
 		})
 	}
+
+	// LateAdmitRoutedHold refuses active Pass covered models even when payg_fallback=true.
+	t.Run("late_admit_refused_during_pass_fallback", func(t *testing.T) {
+		c := zeroedCaps()
+		c.Tiers.Pass.Rolling24hUnitsCap = 500
+		store.SetPassPlanConfig(c)
+		if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, now); err != nil {
+			t.Fatalf("clear pace: %v", err)
+		}
+		_, err := store.LateAdmitRoutedHold(ctx, RoutedLateAdmission{
+			RoutedHoldAdmission: RoutedHoldAdmission{
+				HoldID:              "rh_00000000000000000000000000000001",
+				AccountID:           acct,
+				RequestID:           "req_late_passfb_1",
+				Model:               baseCfg.Model,
+				NormalizedModel:     baseCfg.Model,
+				Day:                 now.Format("2006-01-02"),
+				MaxPromptTokens:     1000,
+				MaxOutputTokens:     1000,
+				PromptRatePerMtok:   1_000_000,
+				CompletionRateMtok:  2_000_000,
+				GlobalMultiplierPPM: 1_000_000,
+				Now:                 now,
+			},
+			OfflineBoundCredits: 10_000,
+			CapCredits:          10_000,
+			OfflineAdmittedAt:   now,
+		})
+		if !errors.Is(err, ErrRoutedLateAdmitNotEligible) {
+			t.Fatalf("expected ErrRoutedLateAdmitNotEligible, got %v", err)
+		}
+	})
 
 	// Concurrent slot limit (ErrPassSlotsBusy) remains enforced even when payg_fallback=true.
 	t.Run("slots_busy_still_blocks_with_fallback", func(t *testing.T) {
@@ -819,6 +867,10 @@ INSERT INTO pass_subscriptions (
 		pass := entry.Tiers[0]
 		if pass.Tier != PassTierStandard || pass.SeatsTotal != wantTotal || pass.SeatsLeft != wantLeft || pass.SoldOut != wantSoldOut {
 			t.Fatalf("%s: got %+v, want total=%d left=%d sold_out=%v", label, pass, wantTotal, wantLeft, wantSoldOut)
+		}
+		plus := entry.Tiers[1]
+		if plus.Tier != PassTierPlus || plus.SeatsTotal != 5 || plus.SeatsLeft != 5 || plus.SoldOut {
+			t.Fatalf("%s: unexpected pass_plus tier: %+v", label, plus)
 		}
 	}
 
