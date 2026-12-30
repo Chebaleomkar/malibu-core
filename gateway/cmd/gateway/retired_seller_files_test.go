@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -157,6 +158,9 @@ func TestStartRemovesRetiredSeller(t *testing.T) {
 			"  google_oauth_enabled: false", "  demo:", "    signing_secret: test-demo-signing-secret-0000",
 			"seller_marketplace:", "  enabled: " + map[bool]string{true: "true", false: "false"}[enabled], "",
 		}, "\n")
+		if args == "overlap" {
+			body, args = body+"  db_path: "+filepath.Join(dir, "gateway.db")+"\n", ""
+		}
 		if enabled {
 			body += "  allow_shared_egress: true\n  db_path: " + filepath.Join(dir, "seller-market.db") + "\n"
 		}
@@ -167,15 +171,19 @@ func TestStartRemovesRetiredSeller(t *testing.T) {
 			"GATEWAY_RETIRED_HELPER": cfg, "GATEWAY_RETIRED_ARGS": args,
 			envReplicationRole: role, envPeerKeySeed: testSeed, envRetireDatabases: "seller", envRemoveRetired: remove,
 		}
-		if role == roleStandby {
+		if role != rolePrimary {
 			env[envPeerURL], env[envStandbyListen] = "https://"+freePort(t), addr
-		} else {
+		}
+		if role != roleStandby {
 			env[envPeerListen] = freePort(t)
 			if args == "" {
 				env["GATEWAY_RETIRED_ARGS"] = "-listen " + addr
 			}
 		}
-		cmd = exec.Command(os.Args[0], "-test.run=^TestStartRemovesRetiredSeller$")
+		// A start that should have been refused would otherwise serve for good.
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		t.Cleanup(cancel)
+		cmd = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartRemovesRetiredSeller$")
 		cmd.Env = os.Environ()
 		for k, v := range env {
 			cmd.Env = append(cmd.Env, k+"="+v)
@@ -186,7 +194,7 @@ func TestStartRemovesRetiredSeller(t *testing.T) {
 		return *retiredSellerFiles(filepath.Join(dir, "seller-market.db"))
 	}
 
-	for _, role := range []string{roleStandby, rolePrimary} {
+	for _, role := range []string{roleStandby, rolePrimary, roleAuto} {
 		for _, remove := range []string{"seller", ""} {
 			t.Run(role+"/"+remove, func(t *testing.T) {
 				t.Parallel()
@@ -226,7 +234,11 @@ func TestStartRemovesRetiredSeller(t *testing.T) {
 						t.Fatalf("no status: %v\n%s", err, log.String())
 					}
 				}
-				if status.Role != role || status.Files == nil {
+				want := role
+				if role == roleAuto {
+					want = roleStandby // nothing on disk to be the primary of
+				}
+				if status.Role != want || status.Files == nil {
 					t.Fatalf("status %+v", status)
 				}
 				// Without the setting, a primary may still open the database to clean it.
@@ -248,6 +260,18 @@ func TestStartRemovesRetiredSeller(t *testing.T) {
 		seller, _ := writeSellerFiles(t, dir)
 		if out, err := cmd.CombinedOutput(); err != nil || len(left(t, dir)) != len(seller) {
 			t.Fatalf("%v, left %v\n%s", err, left(t, dir), out)
+		}
+	})
+	t.Run("path of the gateway database", func(t *testing.T) {
+		t.Parallel()
+		dir, _, cmd := start(t, rolePrimary, "seller", "overlap", false)
+		db := filepath.Join(dir, "gateway.db")
+		if err := os.WriteFile(db, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := cmd.CombinedOutput()
+		if data, readErr := os.ReadFile(db); err == nil || !strings.Contains(string(out), "overlaps") || readErr != nil || string(data) != "x" {
+			t.Fatalf("%v, database %q %v\n%s", err, data, readErr, out)
 		}
 	})
 	t.Run("marketplace on", func(t *testing.T) {

@@ -264,7 +264,8 @@ The gateway keeps `seller-market.db` and still removes deleted accounts from it
 (SPEC-006 §5.16 item 4). The copy on the standby is no longer updated, so it keeps
 the sellers it held when replication stopped, with their encrypted vendor keys.
 - `retired_seller_files` in `GET /admin/replication/status` lists the files that are
-  still on that gateway, `[]` when there are none.
+  still on that gateway, `[]` when there are none. It lists every name that starts
+  with `seller-market.db`.
 - With the release that lets owners delete their account, remove the copy on the
   standby (`seller-market.db` and its side files): deletions on the primary do not
   reach it. This cannot be undone, so the owner of the service approves it first.
@@ -282,5 +283,11 @@ the sellers it held when replication stopped, with their encrypted vendor keys.
   them, on a primary and on a standby. Check `retired_seller_files` on **both**
   gateways. Do not merge that compose change before the owner of the service approved
   the removal: the next deploy, whoever makes it, removes the files.
+  Update `PROD_CANONICAL_SHA256` in the same PR (`deploy/tee/README.md`, "Prod file
+  changes").
+- A start removes the database, its SQLite side files and the replication files next
+  to it. Anything else, such as `seller-market.db.bak` or
+  `seller-market.db.handover`, a link or a folder, stays and stays listed: it may
+  hold sellers' data. Restarting does not help; it needs a code change.
 - Take the setting out again before the marketplace is switched on: the gateway does
   not start with both.

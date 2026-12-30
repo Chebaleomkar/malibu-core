@@ -33,7 +33,9 @@ func resolveRemoveRetired(raw string, retired []string) (bool, error) {
 }
 
 // checkRetiredSellerPath refuses a path whose files could belong to a database
-// in use.
+// in use. It compares the names as plain strings, not by path component: the
+// side files of a database are its name plus a suffix, so a shared beginning
+// already means that one database's files could be taken for the other's.
 func checkRetiredSellerPath(path string, inUse []string) error {
 	if path == "" {
 		return errors.New("the seller marketplace is on, or its database has no path")
@@ -60,7 +62,7 @@ func checkRetiredSellerPath(path string, inUse []string) error {
 func removeRetiredSeller(path string) {
 	removed, err := wipeDemotedPrimaryDBs([]string{path})
 	if err != nil {
-		slog.Error("retired seller database not removed; the next start tries again", "removed_files", len(removed), "error", err)
+		slog.Error("retired seller database not removed; the next start tries again", "path", path, "removed_files", len(removed), "left", *retiredSellerFiles(path), "error", err)
 		return
 	}
 	if len(removed) > 0 {
@@ -70,7 +72,8 @@ func removeRetiredSeller(path string) {
 
 // retiredSellerFiles names what is left of the retired seller database, for the
 // replication status: the gateway may run where nobody can look at its files or
-// its log. nil means that there is no such database here to look for.
+// its log. It also names files that no start removes, such as a backup copy:
+// they may hold sellers' data too. nil means that there is no such database here to look for.
 func retiredSellerFiles(path string) *[]string {
 	if path == "" {
 		return nil
