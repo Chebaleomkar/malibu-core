@@ -43,6 +43,7 @@ const (
 	headerUsageCachedPrompt    = "X-Malibu-Usage-Cached-Prompt-Tokens"
 	headerEHBPKeyID            = "X-Malibu-EHBP-Key-ID"
 	headerEHBPBoundary         = "X-Malibu-EHBP-Boundary"
+	headerRequireStream        = "X-Malibu-EHBP-Require-Stream"
 	headerRequestID            = "X-Request-ID"
 	defaultMaxRequestBytes     = int64(16 << 20)
 	defaultMaxNonStreamResp    = int64(32 << 20)
@@ -631,6 +632,10 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	defer clear(preparedBody)
 	if status != 0 {
 		writeJSONError(w, status, "invalid_request_error", errCode, errMsg)
+		return
+	}
+	if strings.TrimSpace(r.Header.Get(headerRequireStream)) == "1" && !isStream {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_stream_required", "Streaming (stream: true) is required when streaming headers are set")
 		return
 	}
 

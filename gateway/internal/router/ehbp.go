@@ -15,6 +15,7 @@ import (
 	"net/http/httptrace"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,6 +35,7 @@ const (
 	ehbpBoundaryHeader       = "X-Malibu-EHBP-Boundary"
 	ehbpExpectedModelHdr     = "X-Malibu-Expected-Model"
 	ehbpUpstreamModelHdr     = "X-Malibu-Upstream-Model"
+	ehbpRequireStreamHdr     = "X-Malibu-EHBP-Require-Stream"
 	ehbpUsagePromptHdr       = "X-Malibu-Usage-Prompt-Tokens"
 	ehbpUsageCachedPromptHdr = "X-Malibu-Usage-Cached-Prompt-Tokens"
 	ehbpCacheScopeHeader     = "X-Malibu-Cache-Scope"
@@ -63,7 +65,39 @@ const (
 	// teeUpstreamResponseTooLarge is tee-router's 413 for an attested
 	// response over its size limit (SPEC-054-R010).
 	teeUpstreamResponseTooLarge = "upstream_response_too_large"
+	// ehbpStreamRequired is tee-router's 400 when X-Malibu-EHBP-Require-Stream: 1
+	// is sent for a sealed body without stream: true.
+	ehbpStreamRequired = "ehbp_stream_required"
 )
+
+func ehbpStreamHint(r *http.Request) bool {
+	return ehbpExplicitStream(r) ||
+		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+}
+
+// ehbpExplicitStream reports whether the caller explicitly declared
+// X-Malibu-Stream: true. Only explicit declarations opt into tee-router's
+// 400 ehbp_stream_required check and prompt-bound pre-response disconnect
+// settlement, so generic clients sending Accept: text/event-stream with
+// stream:false are not rejected.
+func ehbpExplicitStream(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get(ehbpStreamHeader)), "true")
+}
+
+type ehbpEOFTrackingReader struct {
+	r   *bytes.Reader
+	eof *atomic.Bool
+}
+
+func (e *ehbpEOFTrackingReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if (err == io.EOF || e.r.Len() == 0) && e.eof != nil {
+		e.eof.Store(true)
+	}
+	return n, err
+}
+
+func (e *ehbpEOFTrackingReader) Close() error { return nil }
 
 // teeRouterErrorCode returns error.code from a tee-router JSON error body.
 func teeRouterErrorCode(raw []byte) string {
@@ -526,8 +560,7 @@ func (s *Server) handleEHBPChat(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_pool_unsupported", "Trusted pool routing is not supported with EHBP")
 		return
 	}
-	streamHint := strings.EqualFold(strings.TrimSpace(r.Header.Get(ehbpStreamHeader)), "true") ||
-		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+	streamHint := ehbpStreamHint(r)
 	*streamOut = streamHint
 	*modelOut = requestedModel
 	demand.setFunnelRequestedModel(requestedModel)
@@ -920,25 +953,36 @@ func (s *Server) serveEHBPTEE(
 	// caller can bring about (a disconnect, the free lane's own time limit).
 	// A Malibu-side outage with no answer gives the message back.
 	var freeCounted bool
-	closeHold := func(promptTok, compTok int64, useBound bool, reason string) {
+	closeHold := func(promptTok, compTok int64, useBound, useBoundObserved bool, reason string) {
 		if free != nil {
 			free.settle(wroteRequest.Load(), freeCounted, promptTok, compTok)
 			return
 		}
+		useBoundObserved = useBound && useBoundObserved &&
+			admitResp.Funding == "prepaid" && !admitResp.FreeAccessApplied &&
+			!admitResp.UnlimitedApplied && !admitResp.PassApplied &&
+			isPrepaidObservedDisconnectReason(reason)
 		// Send the cached share only when the admit priced a cache hit, as the
 		// plaintext close does: an older coordinator rejects the field.
 		cachedTok := routedCloseCachedTokens(min(max(closeCachedTok, 0), promptTok), admitResp.PromptCacheHitRatePerMtok)
+		if useBoundObserved {
+			cachedTok = 0
+		}
 		cReq := routedBillingCloseRequest{
 			HoldID:             admitResp.HoldID,
 			PromptTokens:       promptTok,
 			CachedPromptTokens: cachedTok,
 			CompletionTokens:   compTok,
 			UseBound:           useBound,
+			UseBoundObserved:   useBoundObserved,
 			SettleReason:       reason,
 		}
 		closeRec := journal.Record{
+			Version:                         journal.RecordVersion,
+			Kind:                            journal.KindEffect,
 			AccountID:                       subject.AccountID,
 			RequestID:                       reqID,
+			Effect:                          journal.EffectRoutedClose,
 			WrittenAtUnixMS:                 s.now().UTC().UnixMilli(),
 			RoutedHoldID:                    admitResp.HoldID,
 			RoutedPromptCacheHitRatePerMtok: ptrInt64(admitResp.PromptCacheHitRatePerMtok),
@@ -946,6 +990,7 @@ func (s *Server) serveEHBPTEE(
 			PromptTokens:                    promptTok,
 			CompletionTokens:                compTok,
 			RoutedUseBound:                  useBound,
+			RoutedUseBoundObserved:          useBoundObserved,
 			RoutedSettleReason:              reason,
 			RoutedModel:                     modelCfg.ID,
 			RoutedFunding:                   admitResp.Funding,
@@ -970,24 +1015,8 @@ func (s *Server) serveEHBPTEE(
 				break
 			}
 		}
-		_ = s.journal.WriteEffect(journal.Record{
-			Version:                         journal.RecordVersion,
-			Kind:                            journal.KindEffect,
-			AccountID:                       subject.AccountID,
-			RequestID:                       reqID,
-			Effect:                          journal.EffectRoutedClose,
-			WrittenAtUnixMS:                 s.now().UTC().UnixMilli(),
-			RoutedHoldID:                    admitResp.HoldID,
-			RoutedPromptCacheHitRatePerMtok: ptrInt64(admitResp.PromptCacheHitRatePerMtok),
-			RoutedCachedPromptTokens:        cachedTok,
-			PromptTokens:                    promptTok,
-			CompletionTokens:                compTok,
-			RoutedUseBound:                  useBound,
-			RoutedSettleReason:              reason,
-			RoutedModel:                     modelCfg.ID,
-			RoutedFunding:                   admitResp.Funding,
-			RoutedDay:                       admitResp.Day,
-		})
+		closeRec.WrittenAtUnixMS = s.now().UTC().UnixMilli()
+		_ = s.journal.WriteEffect(closeRec)
 		s.sealSettlementEffect(journal.Key{AccountID: subject.AccountID, RequestID: reqID, Effect: journal.EffectRoutedDispatch}, journal.SealSettled)
 		_ = cErr
 	}
@@ -1001,7 +1030,7 @@ func (s *Server) serveEHBPTEE(
 			code = "pass_capacity_unavailable"
 			msg = "Malibu Pass is not available on this route"
 		}
-		closeHold(0, 0, false, reason)
+		closeHold(0, 0, false, false, reason)
 		demand.markGatewayFailure(http.StatusServiceUnavailable, code)
 		writeError(w, http.StatusServiceUnavailable, "server_error", code, msg)
 		return
@@ -1023,7 +1052,7 @@ func (s *Server) serveEHBPTEE(
 		RoutedFunding:      admitResp.Funding,
 		RoutedDay:          admitResp.Day,
 	}); err != nil {
-		closeHold(0, 0, false, "journal_write_failed")
+		closeHold(0, 0, false, false, "journal_write_failed")
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Settlement journal unavailable")
 		return
@@ -1059,11 +1088,40 @@ func (s *Server) serveEHBPTEE(
 		}
 		writeError(w, status, errType, errCode, msg)
 	}
-	resp, err := s.forwardEHBPToTEEWithClient(upCtx, httpClient, r, modelCfg, family, effectiveMaxTokens, encBody, wroteRequest, ehbpCacheScopeFor(s, modelCfg, subject))
+	var bodyReadEOF atomic.Bool
+	wroteDone := make(chan struct{})
+	resp, err := s.forwardEHBPToTEEWithTrace(upCtx, httpClient, r, modelCfg, family, effectiveMaxTokens, encBody, wroteRequest, &bodyReadEOF, wroteDone, ehbpCacheScopeFor(s, modelCfg, subject))
 	if err != nil {
 		if r.Context().Err() != nil {
-			freeCounted = wroteRequest.Load()
-			closeHold(0, 0, wroteRequest.Load(), "client_disconnect")
+			// Go's net/http roundTrip can observe ctx.Done() after writeLoop
+			// finishes flushing the request body and before WroteRequest runs.
+			// r.Context() is already cancelled here, so bound the wait with a
+			// short 50 ms timer when EOF was read to avoid misclassifying a
+			// delivered request as pre-dispatch under load.
+			if !wroteRequest.Load() && bodyReadEOF.Load() {
+				select {
+				case <-wroteDone:
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+			dispatched := wroteRequest.Load()
+			freeCounted = dispatched
+			if dispatched {
+				if free != nil {
+					closeHold(0, 0, true, false, "client_disconnect")
+				} else if ehbpExplicitStream(r) {
+					// Settle prepaid holds at the prompt bound only when the
+					// caller explicitly set X-Malibu-Stream: true. Deploy
+					// tee-router before the gateway so
+					// X-Malibu-EHBP-Require-Stream: 1 is enforced and sealed
+					// stream:false bodies are rejected before calling upstream.
+					closeHold(promptBound, 0, true, true, "client_disconnect_after_dispatch")
+				} else {
+					closeHold(0, 0, true, false, "client_disconnect")
+				}
+			} else {
+				closeHold(0, 0, false, false, "client_disconnect_pre_dispatch")
+			}
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return
 		}
@@ -1074,12 +1132,12 @@ func (s *Server) serveEHBPTEE(
 			// once the request was written: a non-streamed request can run
 			// the model for the whole limit before any answer (issue #675).
 			freeCounted = wroteRequest.Load()
-			closeHold(0, 0, wroteRequest.Load(), "app_free_deadline")
+			closeHold(0, 0, wroteRequest.Load(), false, "app_free_deadline")
 			writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP request failed")
 			return
 		}
 		s.routerBackend.recordFailure(endpoint, s.now().UTC())
-		closeHold(0, 0, false, "upstream_transport_error")
+		closeHold(0, 0, false, false, "upstream_transport_error")
 		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP request failed")
 		return
 	}
@@ -1091,19 +1149,19 @@ func (s *Server) serveEHBPTEE(
 		// gated limits; anything else fails closed and is never relayed.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		s.routerBackend.recordFailure(endpoint, s.now().UTC())
-		closeHold(0, 0, false, "upstream_error")
+		closeHold(0, 0, false, false, "upstream_error")
 		writeTEEError(http.StatusServiceUnavailable, "service_unavailable", gatedkey.CodeSafetyUnavailable, gatedRefusalMessages[gatedkey.CodeSafetyUnavailable])
 		return
 	}
 	if resp.StatusCode == http.StatusUnprocessableEntity {
 		rawProblem, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		if isEHBPKeyConfigProblem(resp.Header.Get("Content-Type"), rawProblem) {
-			closeHold(0, 0, false, "ehbp_key_mismatch")
+			closeHold(0, 0, false, false, "ehbp_key_mismatch")
 			demand.markGatewayFailure(http.StatusUnprocessableEntity, "ehbp_key_mismatch")
 			relayEHBPProblemJSONBytes(w, rawProblem)
 			return
 		}
-		closeHold(0, 0, false, "upstream_rejected")
+		closeHold(0, 0, false, false, "upstream_rejected")
 		status, errType, errCode, msg := scrubRoutedUpstreamError(resp.StatusCode)
 		writeTEEError(status, errType, errCode, msg)
 		return
@@ -1115,12 +1173,12 @@ func (s *Server) serveEHBPTEE(
 		// sealed, so its code cannot be read (or forged) here.
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		if teeRouterErrorCode(rawErr) == gatedkey.CodeSafetyUnavailable {
-			closeHold(0, 0, false, "upstream_error")
+			closeHold(0, 0, false, false, "upstream_error")
 			writeTEEError(http.StatusServiceUnavailable, "service_unavailable", gatedkey.CodeSafetyUnavailable, gatedRefusalMessages[gatedkey.CodeSafetyUnavailable])
 			return
 		}
 		s.routerBackend.recordFailure(endpoint, s.now().UTC())
-		closeHold(0, 0, false, "upstream_error")
+		closeHold(0, 0, false, false, "upstream_error")
 		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
@@ -1128,7 +1186,7 @@ func (s *Server) serveEHBPTEE(
 		resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusForbidden {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		s.routerBackend.recordFailure(endpoint, s.now().UTC())
-		closeHold(0, 0, false, "upstream_error")
+		closeHold(0, 0, false, false, "upstream_error")
 		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
@@ -1138,7 +1196,7 @@ func (s *Server) serveEHBPTEE(
 		// the model's answer was over the size limit: that uses the free
 		// message. Other refusals can be Malibu-side and give it back.
 		freeCounted = appFreeCountsRefusal(resp.StatusCode, teeRouterErrorCode(rawErr))
-		closeHold(0, 0, false, "upstream_rejected")
+		closeHold(0, 0, false, false, "upstream_rejected")
 		if resp.StatusCode == http.StatusBadRequest {
 			// A gated request's safety refusals pass through unchanged. The
 			// hold above closes at zero with the reason any upstream 400
@@ -1154,6 +1212,9 @@ func (s *Server) serveEHBPTEE(
 				return
 			case enclaveCacheRouteUnsupported:
 				writeTEEError(http.StatusBadRequest, "invalid_request_error", enclaveCacheRouteUnsupported, "This endpoint is not available on this TEE route; use /v1/chat/completions")
+				return
+			case ehbpStreamRequired:
+				writeTEEError(http.StatusBadRequest, "invalid_request_error", "invalid_request", "Streaming (stream: true) is required when X-Malibu-Stream: true is sent")
 				return
 			}
 		}
@@ -1204,7 +1265,7 @@ func (s *Server) serveEHBPTEE(
 		if cTok > effectiveMaxTokens {
 			cTok = effectiveMaxTokens
 		}
-		closeHold(pTok, cTok, false, "completed")
+		closeHold(pTok, cTok, false, false, "completed")
 		demand.markTerminalOutcome(pTok, cTok, "ok", true)
 	} else {
 		estComp := ehbpEstimateCompletionTokensFromCiphertext(bytesRelayed, effectiveMaxTokens)
@@ -1218,7 +1279,7 @@ func (s *Server) serveEHBPTEE(
 			outcome = "upstream_error"
 			estComp = 0
 		}
-		closeHold(promptBound, estComp, false, reason)
+		closeHold(promptBound, estComp, false, false, reason)
 		demand.markTerminalOutcome(promptBound, estComp, outcome, true)
 	}
 }
@@ -1251,20 +1312,51 @@ func (s *Server) forwardEHBPToTEEWithClient(
 	wroteRequest *atomic.Bool,
 	cacheScope string,
 ) (*http.Response, error) {
+	return s.forwardEHBPToTEEWithTrace(ctx, httpClient, inbound, modelCfg, family, effectiveMaxTokens, encBody, wroteRequest, nil, nil, cacheScope)
+}
+
+func (s *Server) forwardEHBPToTEEWithTrace(
+	ctx context.Context,
+	httpClient *http.Client,
+	inbound *http.Request,
+	modelCfg config.RouterBackendModelConfig,
+	family string,
+	effectiveMaxTokens int64,
+	encBody []byte,
+	wroteRequest *atomic.Bool,
+	bodyReadEOF *atomic.Bool,
+	wroteDone chan struct{},
+	cacheScope string,
+) (*http.Response, error) {
 	if httpClient == nil {
 		httpClient = s.ehbpNoRedirectClient()
 	}
+	var wroteOnce sync.Once
 	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
 				wroteRequest.Store(true)
+				if wroteDone != nil {
+					wroteOnce.Do(func() { close(wroteDone) })
+				}
 			}
 		},
 	})
 	upURL := strings.TrimRight(modelCfg.EHBPUpstreamURL, "/") + ehbpFamilyPath(family)
-	upReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, upURL, bytes.NewReader(encBody))
+	var body io.Reader = bytes.NewReader(encBody)
+	if bodyReadEOF != nil {
+		body = &ehbpEOFTrackingReader{r: bytes.NewReader(encBody), eof: bodyReadEOF}
+	}
+	upReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, upURL, body)
 	if err != nil {
 		return nil, err
+	}
+	if bodyReadEOF != nil {
+		upReq.ContentLength = int64(len(encBody))
+		upReq.GetBody = func() (io.ReadCloser, error) {
+			bodyReadEOF.Store(false)
+			return &ehbpEOFTrackingReader{r: bytes.NewReader(encBody), eof: bodyReadEOF}, nil
+		}
 	}
 	// Never forward the router backend's upstream provider API key to tee-router;
 	// authenticate hop-to-hop only with the dedicated EHBP inbound token.
@@ -1282,6 +1374,9 @@ func (s *Server) forwardEHBPToTEEWithClient(
 	upReq.Header.Set(ehbpMaxTokensHeader, maxTokensStr)
 	if keyID := strings.TrimSpace(inbound.Header.Get(ehbpKeyIDHeader)); keyID != "" {
 		upReq.Header.Set(ehbpKeyIDHeader, keyID)
+	}
+	if ehbpExplicitStream(inbound) {
+		upReq.Header.Set(ehbpRequireStreamHdr, "1")
 	}
 	upReq.Header.Set("X-Request-ID", requestID(inbound))
 	if gatedRequest(inbound.Context()) {
