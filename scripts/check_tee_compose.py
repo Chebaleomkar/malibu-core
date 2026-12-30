@@ -3189,6 +3189,7 @@ def check_prod(
         extra_templates={k: v for k, v in templates.items() if k != "gateway_yaml" and isinstance(v, str)},
     )
     errors += _check_retire_databases_env("docker-compose.prod.yaml", services, require_seller=True)
+    errors += _check_remove_retired_env("docker-compose.prod.yaml", services)
     return errors
 
 
@@ -3203,6 +3204,7 @@ DISABLED_SELLER_ENV_NAMES = (
 )
 DISABLED_SELLER_ENV_RE = re.compile(r"MALIBU_SELLER_[A-Z0-9_]+")
 RETIRE_DATABASES_ENV_NAME = "MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES"
+REMOVE_RETIRED_ENV_NAME = "MACPROVIDER_GATEWAY_REPLICATION_REMOVE_RETIRED_DATABASES"
 REPLICA_DB_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 TEMPLATE_ENV_KEYS = {"GATEWAY_YAML_TEMPLATE", "CADDYFILE_TEMPLATE", "OPS_CADDYFILE_TEMPLATE"}
 
@@ -3399,6 +3401,30 @@ def _check_retire_databases_env(label: str, services: dict[str, Any], require_se
         errors.append(
             f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} must include 'seller' while seller_marketplace.enabled is false"
         )
+    return errors
+
+
+def _check_remove_retired_env(label: str, services: dict[str, Any]) -> list[str]:
+    """The gateway refuses to start with a bad value; find it before a deploy."""
+    errors: list[str] = []
+    for name, svc in services.items():
+        env = svc.get("environment") if isinstance(svc, dict) else None
+        if isinstance(env, dict):
+            values = [env[REMOVE_RETIRED_ENV_NAME]] if REMOVE_RETIRED_ENV_NAME in env else []
+        else:
+            values = [
+                str(item).partition("=")[2] for item in env or [] if str(item).partition("=")[0] == REMOVE_RETIRED_ENV_NAME
+            ]
+        if not values:
+            continue
+        if name != "gateway":
+            errors.append(f"{label}: {name}: must not receive {REMOVE_RETIRED_ENV_NAME}")
+        elif values != ["seller"]:
+            errors.append(f"{label}: gateway: {REMOVE_RETIRED_ENV_NAME} must be the string 'seller'")
+        else:
+            retired, _ = _parse_retire_env_value(str(_env(svc).get(RETIRE_DATABASES_ENV_NAME, "")))
+            if "seller" not in retired:
+                errors.append(f"{label}: gateway: {REMOVE_RETIRED_ENV_NAME} needs 'seller' in {RETIRE_DATABASES_ENV_NAME}")
     return errors
 
 
@@ -3779,6 +3805,7 @@ def check_standby(
         extra_templates={k: v for k, v in templates.items() if k != "gateway_yaml" and isinstance(v, str)},
     )
     errors += _check_retire_databases_env("docker-compose.standby.yaml", services, require_seller=True)
+    errors += _check_remove_retired_env("docker-compose.standby.yaml", services)
     # Seller-config, storage, and shared volume parity with prod.
     if isinstance(prod_compose, dict):
         prod_svcs = prod_compose.get("services") if isinstance(prod_compose.get("services"), dict) else {}
@@ -3796,6 +3823,10 @@ def check_standby(
         elif prod_retire_raw != st_retire_raw:
             errors.append(
                 f"docker-compose.standby.yaml: gateway: {RETIRE_DATABASES_ENV_NAME} must match docker-compose.prod.yaml"
+            )
+        if (REMOVE_RETIRED_ENV_NAME in prod_gw_env) != (REMOVE_RETIRED_ENV_NAME in gw_env):
+            errors.append(
+                f"docker-compose.standby.yaml: gateway: {REMOVE_RETIRED_ENV_NAME} must match docker-compose.prod.yaml"
             )
         prod_vols = prod_compose.get("volumes") or {}
         if isinstance(st_vols, dict) and isinstance(prod_vols, dict):

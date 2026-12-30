@@ -167,6 +167,8 @@ type standbyStatusResponse struct {
 	FollowerHalted bool `json:"follower_halted"`
 	// AutomaticRole: after a promotion this process goes on as the primary.
 	AutomaticRole bool `json:"automatic_role"`
+	// RetiredSellerFiles is left out when there is no retired seller database.
+	RetiredSellerFiles *[]string `json:"retired_seller_files,omitempty"`
 }
 
 // standbyControlKeys are the bearer keys of the standby control routes.
@@ -382,6 +384,7 @@ func (c *standbyController) handleStatus(w http.ResponseWriter, r *http.Request)
 		FollowerPaused:        c.pauseReq.Load(),
 		FollowerHalted:        c.halted.Load(),
 		AutomaticRole:         c.repl.Auto,
+		RetiredSellerFiles:    retiredSellerFiles(c.repl.RetiredSellerPath),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

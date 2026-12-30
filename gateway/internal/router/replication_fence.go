@@ -37,6 +37,9 @@ type ReplicationFenceHooks struct {
 	Generations     func() map[string]string
 	DemoteReset     func(ctx context.Context) ([]string, error)
 	TriggerShutdown func()
+	// RetiredSellerFiles names what is left on disk of a retired seller
+	// database; nil when there is none to look for. It may be unset.
+	RetiredSellerFiles func() *[]string
 
 	// The hooks below are set for an automatic role only.
 
@@ -462,6 +465,11 @@ func (s *Server) handleAdminReplicationStatus(w http.ResponseWriter, r *http.Req
 	}
 	if journalErr != "" {
 		resp["journal_error"] = journalErr
+	}
+	if list := s.replicationFence.hooks.RetiredSellerFiles; list != nil {
+		if files := list(); files != nil {
+			resp["retired_seller_files"] = *files
+		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, resp)

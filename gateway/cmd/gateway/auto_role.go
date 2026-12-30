@@ -526,14 +526,18 @@ func (p *primaryStart) handleStatus(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	reason, peer, pending, waitsFor := p.reason, p.lastPeer, p.pending, p.waitsFor
 	p.mu.Unlock()
-	writeControlJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok": true, "role": "held", "automatic_role": true, "reason": reason, "sources": p.generations(),
 		"answers_pending": pending, "answers_pending_reason": waitsFor,
 		"peer": map[string]any{
 			"reachable": peer.Reachable, "role": peer.Role, "fenced": peer.Fenced,
 			"same_data": peer.SameData, "newer": peer.Newer,
 		},
-	})
+	}
+	if files := retiredSellerFiles(p.repl.RetiredSellerPath); files != nil {
+		resp["retired_seller_files"] = *files
+	}
+	writeControlJSON(w, http.StatusOK, resp)
 }
 
 // control authorizes a mutating call and claims the decision slot.
