@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 func TestGatewayPlansCORSPreflightAndOriginHeaders(t *testing.T) {
@@ -370,5 +372,56 @@ func TestGatewayUnlimitedCheckoutForwardsTrustedBuyerClientIP(t *testing.T) {
 	h.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK || gotIP != "" {
 		t.Fatalf("GET /v1/plans/me status=%d gotIP=%q want empty", rec2.Code, gotIP)
+	}
+}
+
+func TestGatewayPlansMeSetsAccountVerifiedHeaderAndIgnoresSpoof(t *testing.T) {
+	var gotVerified string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotVerified = r.Header.Get(plansAccountVerifiedHeader)
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, nil)
+
+	unverifiedKey := createAccountAndKey(t, store, cfg, "acct_unver")
+	verifiedKey := createAccountAndKey(t, store, cfg, "acct_ver")
+	if err := store.AddAccountIdentity(context.Background(), storage.AccountIdentity{
+		AccountID:      "acct_ver",
+		Provider:       "github",
+		ProviderUserID: "12345",
+		CreatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("AddAccountIdentity: %v", err)
+	}
+
+	// Unverified account spoofing duplicate X-MacProvider-Account-Verified: true must send false.
+	req := httptest.NewRequest(http.MethodGet, "/v1/plans/me", nil)
+	req.Header.Set("Authorization", "Bearer "+unverifiedKey)
+	req.Header.Add(plansAccountVerifiedHeader, "true")
+	req.Header.Add(plansAccountVerifiedHeader, "true")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || gotVerified != "false" {
+		t.Fatalf("unverified /v1/plans/me status=%d header=%q want false", rec.Code, gotVerified)
+	}
+
+	// Verified OAuth account must send true.
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/plans/me", nil)
+	req2.Header.Set("Authorization", "Bearer "+verifiedKey)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || gotVerified != "true" {
+		t.Fatalf("verified /v1/plans/me status=%d header=%q want true", rec2.Code, gotVerified)
+	}
+
+	// Non-me plans routes must not forward X-MacProvider-Account-Verified.
+	gotVerified = "sentinel"
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/plans/subscribe", strings.NewReader(`{"tier":"builder"}`))
+	req3.Header.Set("Authorization", "Bearer "+verifiedKey)
+	req3.Header.Set(plansAccountVerifiedHeader, "true")
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK || gotVerified != "" {
+		t.Fatalf("non-me /v1/plans/subscribe status=%d header=%q want empty", rec3.Code, gotVerified)
 	}
 }
