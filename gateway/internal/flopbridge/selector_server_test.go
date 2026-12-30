@@ -3108,6 +3108,11 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line
 	if h := <-holdCh; h.code != http.StatusOK || srv.selector.isBad(pubA) {
 		t.Fatalf("queued cancel broke active slot: %d %s", h.code, h.body)
 	}
+	// The canceled turn keeps the session busy until the worker has answered it,
+	// which can be after the holding turn returned. A busy session is not idle.
+	for dl := time.Now().Add(2 * time.Second); len(pr.BusyMiners("qwen/qwen3-32b-fp8")) > 0 && time.Now().Before(dl); {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if _, ok := pr.LookupPooled("qwen/qwen3-32b-fp8"); !ok {
 		t.Fatalf("expected minerA warm")
 	}
