@@ -558,3 +558,286 @@ func TestPassAbusePacingConcurrencyAndRollingCap(t *testing.T) {
 		t.Fatalf("operator clear: %v %v", toDeep, err)
 	}
 }
+
+func TestPassPaygFallbackCapsPacingAndSlots(t *testing.T) {
+	store, baseCfg := openPassTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	end := now.Add(30 * 24 * time.Hour)
+	const acct = "acct_pfb"
+
+	if _, _, err := store.CheckAndMintPassInvoice(ctx, PassInvoiceInput{
+		InvoiceID: "in_pfb_1", SubscriptionID: "sub_pfb_1", AccountID: acct, CustomerID: "cus_pfb",
+		Tier: PassTierStandard, PaymentIntentID: "pi_pfb_1", AmountCents: baseCfg.Tiers.Pass.PriceCents,
+		PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+		Card: PassCardTelemetry{Fingerprint: "fp_pfb_1"},
+	}, now); err != nil {
+		t.Fatalf("mint: %v", err)
+	}
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return recordPassUsageTx(ctx, conn, baseCfg, acct, PassTierStandard, now, 0, 0, 1000)
+	}); err != nil {
+		t.Fatalf("seed usage: %v", err)
+	}
+
+	admit := func(reqID string, at time.Time) (RoutedHold, error) {
+		return store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID:           acct,
+			RequestID:           reqID,
+			Model:               baseCfg.Model,
+			NormalizedModel:     baseCfg.Model,
+			Funding:             RoutedFundingAuto,
+			Day:                 at.Format("2006-01-02"),
+			MaxPromptTokens:     1000,
+			MaxOutputTokens:     1000,
+			PromptRatePerMtok:   1_000_000,
+			CompletionRateMtok:  2_000_000,
+			GlobalMultiplierPPM: 1_000_000,
+			Now:                 at,
+		})
+	}
+	zeroedCaps := func() config.PassPlanConfig {
+		c := baseCfg
+		c.Tiers.Pass.UnitsPerPeriod = 0
+		c.Tiers.Pass.Day1UnitsCap = 0
+		c.Tiers.Pass.Rolling1hUnitsCap = 0
+		c.Tiers.Pass.Rolling24hUnitsCap = 0
+		c.Tiers.Pass.Rolling7dUnitsCap = 0
+		c.AbusePacing.Enabled = false
+		return c
+	}
+	passUsageUnits := func() int64 {
+		var u int64
+		if err := store.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(fair_use_units), 0) FROM pass_usage_hourly WHERE account_id = ?`, acct).Scan(&u); err != nil {
+			t.Fatalf("sum pass usage: %v", err)
+		}
+		return u
+	}
+
+	cases := []struct {
+		name     string
+		setup    func()
+		wantErr  func(error) bool
+		wantDesc string
+	}{
+		{
+			name: "day1",
+			setup: func() {
+				c := zeroedCaps()
+				c.Tiers.Pass.Day1UnitsCap = 500
+				store.SetPassPlanConfig(c)
+				_, _, _ = store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, now)
+			},
+			wantErr: func(err error) bool {
+				var ce *PassCapError
+				return errors.As(err, &ce) && ce.Window == "day1"
+			},
+			wantDesc: "PassCapError(day1)",
+		},
+		{
+			name: "rolling_24h",
+			setup: func() {
+				c := zeroedCaps()
+				c.Tiers.Pass.Rolling1hUnitsCap = 0
+				c.Tiers.Pass.Rolling24hUnitsCap = 500
+				c.Tiers.Pass.Rolling7dUnitsCap = 0
+				store.SetPassPlanConfig(c)
+				_, _, _ = store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, now)
+			},
+			wantErr: func(err error) bool {
+				var ce *PassCapError
+				return errors.As(err, &ce) && ce.Window == "24h"
+			},
+			wantDesc: "PassCapError(24h)",
+		},
+		{
+			name: "abuse_pacing_soft",
+			setup: func() {
+				c := zeroedCaps()
+				c.AbusePacing.Enabled = true
+				c.AbusePacing.SoftPaceUnitsPerHour = 500
+				c.AbusePacing.DeepPaceUnitsPerHour = 200
+				store.SetPassPlanConfig(c)
+				if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceSoft, now); err != nil {
+					t.Fatalf("set soft pace: %v", err)
+				}
+			},
+			wantErr: func(err error) bool {
+				var pe *PassPaceError
+				return errors.As(err, &pe) && pe.Tier == PassAbusePaceSoft
+			},
+			wantDesc: "PassPaceError(soft)",
+		},
+		{
+			name: "abuse_pacing_deep",
+			setup: func() {
+				c := zeroedCaps()
+				c.AbusePacing.Enabled = true
+				c.AbusePacing.SoftPaceUnitsPerHour = 500
+				c.AbusePacing.DeepPaceUnitsPerHour = 200
+				store.SetPassPlanConfig(c)
+				if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceDeep, now); err != nil {
+					t.Fatalf("set deep pace: %v", err)
+				}
+			},
+			wantErr: func(err error) bool {
+				var pe *PassPaceError
+				return errors.As(err, &pe) && pe.Tier == PassAbusePaceDeep
+			},
+			wantDesc: "PassPaceError(deep)",
+		},
+	}
+
+	// payg_fallback=false blocks on every cap/pacing window.
+	for _, tc := range cases {
+		t.Run("disabled_"+tc.name, func(t *testing.T) {
+			tc.setup()
+			if _, err := store.SetPassPaygFallback(ctx, acct, false, now); err != nil {
+				t.Fatalf("disable fallback: %v", err)
+			}
+			_, err := admit("req_off_"+tc.name, now)
+			if !tc.wantErr(err) {
+				t.Fatalf("expected %s, got %v", tc.wantDesc, err)
+			}
+		})
+	}
+
+	// payg_fallback=true at $0 balance fails with ErrRoutedInsufficientPrepaid.
+	if _, err := store.SetPassPaygFallback(ctx, acct, true, now); err != nil {
+		t.Fatalf("enable fallback: %v", err)
+	}
+	for _, tc := range cases {
+		t.Run("enabled_zero_balance_"+tc.name, func(t *testing.T) {
+			tc.setup()
+			_, err := admit("req_zero_"+tc.name, now)
+			if !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+				t.Fatalf("expected ErrRoutedInsufficientPrepaid at $0 balance, got %v", err)
+			}
+		})
+	}
+
+	// Seed prepaid credits; payg_fallback=true falls through to normal PAYG
+	// billing and does NOT increment pass_usage_hourly.
+	seedAdditionalPrepaidDeposit(t, store, acct, "nonce_pfb_1", 100_000, now)
+	beforeUsage := passUsageUnits()
+	for _, tc := range cases {
+		t.Run("enabled_charged_payg_"+tc.name, func(t *testing.T) {
+			tc.setup()
+			beforeBal, err := store.PrepaidBalanceFor(ctx, acct)
+			if err != nil {
+				t.Fatalf("balance before: %v", err)
+			}
+			hold, err := admit("req_payg_"+tc.name, now)
+			if err != nil {
+				t.Fatalf("admit payg fallback: %v", err)
+			}
+			if hold.PassApplied || hold.Funding != RoutedFundingPrepaid || hold.BoundCredits <= 0 {
+				t.Fatalf("expected prepaid PAYG hold, got %+v", hold)
+			}
+			charge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+				HoldID:           hold.HoldID,
+				PromptTokens:     500,
+				CompletionTokens: 500,
+				SettleReason:     "completed",
+				Now:              now,
+			})
+			if err != nil {
+				t.Fatalf("close payg fallback: %v", err)
+			}
+			if charge.PassApplied || charge.GrossCredits <= 0 {
+				t.Fatalf("expected non-zero PAYG charge, got %+v", charge)
+			}
+			afterBal, err := store.PrepaidBalanceFor(ctx, acct)
+			if err != nil {
+				t.Fatalf("balance after: %v", err)
+			}
+			if afterBal.SpentCredits != beforeBal.SpentCredits+charge.GrossCredits {
+				t.Fatalf("spent = %d, want %d", afterBal.SpentCredits, beforeBal.SpentCredits+charge.GrossCredits)
+			}
+			if got := passUsageUnits(); got != beforeUsage {
+				t.Fatalf("pass usage changed during PAYG fallback: got %d want %d", got, beforeUsage)
+			}
+		})
+	}
+
+	// Concurrent slot limit (ErrPassSlotsBusy) remains enforced even when payg_fallback=true.
+	t.Run("slots_busy_still_blocks_with_fallback", func(t *testing.T) {
+		c := zeroedCaps()
+		store.SetPassPlanConfig(c)
+		if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, now); err != nil {
+			t.Fatalf("clear pace: %v", err)
+		}
+		h1, err := admit("req_slot_1", now)
+		if err != nil || !h1.PassApplied {
+			t.Fatalf("admit slot 1: %+v err=%v", h1, err)
+		}
+		h2, err := admit("req_slot_2", now)
+		if err != nil || !h2.PassApplied {
+			t.Fatalf("admit slot 2: %+v err=%v", h2, err)
+		}
+		if _, err := admit("req_slot_3", now); !errors.Is(err, ErrPassSlotsBusy) {
+			t.Fatalf("expected ErrPassSlotsBusy even with payg_fallback=true, got %v", err)
+		}
+	})
+}
+
+func TestPassPlanCatalogSeats(t *testing.T) {
+	store, cfg := openPassTestStore(t)
+	cfg.Tiers.Pass.MaxActiveSubscribers = 10
+	cfg.Tiers.PassPlus.MaxActiveSubscribers = 5
+	store.SetPassPlanConfig(cfg)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	end := now.Add(30 * 24 * time.Hour)
+
+	seedSubs := func(from, to int) {
+		for i := from; i < to; i++ {
+			id := fmt.Sprintf("seat_%d", i)
+			if _, err := store.db.ExecContext(ctx, `
+INSERT INTO pass_subscriptions (
+    account_id, tier, stripe_subscription_id, stripe_customer_id, status,
+    current_period_start_ms, current_period_end_ms, first_period_start_ms,
+    cancel_at_period_end, canceled_at_ms, payg_fallback, abuse_pace_tier,
+    created_at_utc, updated_at_utc
+) VALUES (?, 'pass', ?, ?, 'active', ?, ?, ?, 0, 0, 0, 'none', ?, ?)`,
+				"acct_"+id, "sub_"+id, "cus_"+id, now.UnixMilli(), end.UnixMilli(), now.UnixMilli(),
+				now.Format(unlimTSFmt), now.Format(unlimTSFmt)); err != nil {
+				t.Fatalf("seed sub %d: %v", i, err)
+			}
+		}
+	}
+
+	check := func(label string, wantTotal, wantLeft int, wantSoldOut bool) {
+		t.Helper()
+		entry, err := store.PassPlanCatalogEntry(ctx, now)
+		if err != nil {
+			t.Fatalf("%s: PassPlanCatalogEntry: %v", label, err)
+		}
+		if len(entry.Tiers) != 2 {
+			t.Fatalf("%s: expected 2 tiers, got %d", label, len(entry.Tiers))
+		}
+		pass := entry.Tiers[0]
+		if pass.Tier != PassTierStandard || pass.SeatsTotal != wantTotal || pass.SeatsLeft != wantLeft || pass.SoldOut != wantSoldOut {
+			t.Fatalf("%s: got %+v, want total=%d left=%d sold_out=%v", label, pass, wantTotal, wantLeft, wantSoldOut)
+		}
+	}
+
+	check("0_of_10", 10, 10, false)
+	seedSubs(0, 6)
+	check("6_of_10", 10, 4, false)
+	seedSubs(6, 10)
+	check("10_of_10", 10, 0, true)
+	seedSubs(10, 12)
+	check("12_of_10_over_cap", 10, 0, true)
+
+	static := store.PassPlanCatalogStaticEntry()
+	if len(static.Tiers) != 2 {
+		t.Fatalf("static: expected 2 tiers, got %d", len(static.Tiers))
+	}
+	if static.Tiers[0].SeatsTotal != 10 || static.Tiers[0].SeatsLeft != 0 || !static.Tiers[0].SoldOut {
+		t.Fatalf("static pass tier mismatch: %+v", static.Tiers[0])
+	}
+	if static.Tiers[1].SeatsTotal != 5 || static.Tiers[1].SeatsLeft != 0 || !static.Tiers[1].SoldOut {
+		t.Fatalf("static pass_plus tier mismatch: %+v", static.Tiers[1])
+	}
+}

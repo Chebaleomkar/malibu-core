@@ -184,3 +184,50 @@ func TestPassPaceEndpointsAndFollowUps(t *testing.T) {
 		t.Fatalf("admin clear failed: %d %+v", recA.Code, sub)
 	}
 }
+
+func TestPassCatalogSeatFieldsJSON(t *testing.T) {
+	store := openTestBillingStore(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	cfg := store.PassPlanConfig()
+	cfg.Tiers.Pass.MaxActiveSubscribers = 10
+	cfg.Tiers.PassPlus.MaxActiveSubscribers = 4
+	store.SetPassPlanConfig(cfg)
+
+	h := NewHandler(Deps{
+		GatewayServiceToken: "gw-tok",
+		Store:               store,
+		Logger:              zerolog.Nop(),
+		Now:                 func() time.Time { return now },
+	})
+	req := httptest.NewRequest(http.MethodGet, PlansPrefix+"catalog", nil)
+	req.Header.Set("Authorization", "Bearer gw-tok")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("catalog status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Pass struct {
+			Tiers []struct {
+				Tier       string `json:"tier"`
+				SeatsTotal *int   `json:"seats_total"`
+				SeatsLeft  *int   `json:"seats_left"`
+				SoldOut    *bool  `json:"sold_out"`
+			} `json:"tiers"`
+		} `json:"pass"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal catalog: %v", err)
+	}
+	if len(resp.Pass.Tiers) != 2 {
+		t.Fatalf("expected 2 pass tiers, got %d", len(resp.Pass.Tiers))
+	}
+	p0 := resp.Pass.Tiers[0]
+	if p0.Tier != billing.PassTierStandard || p0.SeatsTotal == nil || *p0.SeatsTotal != 10 || p0.SeatsLeft == nil || *p0.SeatsLeft != 10 || p0.SoldOut == nil || *p0.SoldOut {
+		t.Fatalf("unexpected pass tier json: %+v", p0)
+	}
+	p1 := resp.Pass.Tiers[1]
+	if p1.Tier != billing.PassTierPlus || p1.SeatsTotal == nil || *p1.SeatsTotal != 4 || p1.SeatsLeft == nil || *p1.SeatsLeft != 4 || p1.SoldOut == nil || *p1.SoldOut {
+		t.Fatalf("unexpected pass_plus tier json: %+v", p1)
+	}
+}
