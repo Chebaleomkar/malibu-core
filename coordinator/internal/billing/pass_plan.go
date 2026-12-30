@@ -1267,8 +1267,9 @@ INSERT INTO pass_subscription_invoices (
 	return granted, replay, err
 }
 
-// RecordPassInvoiceRejected records a rejected invoice with granted=0 idempotently.
-func (s *Store) RecordPassInvoiceRejected(ctx context.Context, in PassInvoiceInput, now time.Time) error {
+// RecordPassInvoiceRejected records a rejected invoice with granted=0 idempotently
+// and reports whether a new rejection row was inserted (false on replay).
+func (s *Store) RecordPassInvoiceRejected(ctx context.Context, in PassInvoiceInput, now time.Time) (bool, error) {
 	in.InvoiceID = unlimTrim(in.InvoiceID)
 	in.SubscriptionID = unlimTrim(in.SubscriptionID)
 	in.AccountID = unlimTrim(in.AccountID)
@@ -1277,35 +1278,45 @@ func (s *Store) RecordPassInvoiceRejected(ctx context.Context, in PassInvoiceInp
 		normTier = PassTierStandard
 	}
 	if !validUnlimitedStripeID(in.InvoiceID) || !validUnlimitedStripeID(in.SubscriptionID) || !unlimitedAccountIDPattern.MatchString(in.AccountID) {
-		return ErrPlanInvalidInput
+		return false, ErrPlanInvalidInput
 	}
 	stamp := utcNow(now).Format(unlimTSFmt)
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	var inserted bool
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractPassPlan); err != nil {
 			return fmt.Errorf("pass: compat floor: %w", err)
 		}
-		_, err := conn.ExecContext(ctx, `
+		res, err := conn.ExecContext(ctx, `
 INSERT OR IGNORE INTO pass_subscription_invoices (
     stripe_invoice_id, stripe_subscription_id, account_id, tier,
     payment_intent_id, card_fingerprint, amount_cents, granted, created_at_utc
 ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
 			in.InvoiceID, in.SubscriptionID, in.AccountID, normTier,
 			unlimTrim(in.PaymentIntentID), unlimTrim(in.Card.Fingerprint), max(in.AmountCents, 0), stamp)
-		return err
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		inserted = n > 0
+		return nil
 	})
+	return inserted, err
 }
 
 // SetPassSubscriptionStatus updates a Pass subscription row from Stripe state.
-// When the subscription cleanly cancels in good standing, its active card
-// fingerprint is released and returned so the caller can remove it from the
-// Radar active list (banned cards are never released).
-func (s *Store) SetPassSubscriptionStatus(ctx context.Context, subID, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, canceledAtMs int64, now time.Time) (releasedFP string, err error) {
+// When the subscription cleanly cancels in good standing, all active card
+// fingerprints linked to it are released and returned so the caller can remove
+// them from the Radar active list (banned cards are never released).
+func (s *Store) SetPassSubscriptionStatus(ctx context.Context, subID, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, canceledAtMs int64, now time.Time) (releasedFPs []string, err error) {
 	subID = unlimTrim(subID)
 	if !validUnlimitedStripeID(subID) {
-		return "", ErrPlanInvalidInput
+		return nil, ErrPlanInvalidInput
 	}
 	switch status {
 	case "incomplete", "active", "past_due", "canceled", "unpaid", "paused", "revoked":
+	case "incomplete_expired":
+		// Abandoned 3DS/initial payment is terminal and never grants entitlement.
+		status = "canceled"
 	default:
 		status = "canceled"
 	}
@@ -1368,12 +1379,12 @@ UPDATE pass_card_fingerprints
  WHERE stripe_subscription_id = ? AND state = 'active'`, stamp, subID); err != nil {
 					return fmt.Errorf("pass: release card fingerprints: %w", err)
 				}
-				releasedFP = activeFPs[0]
+				releasedFPs = activeFPs
 			}
 		}
 		return nil
 	})
-	return releasedFP, err
+	return releasedFPs, err
 }
 
 // RevokePassSubscription revokes a Pass subscription in the ledger, records an

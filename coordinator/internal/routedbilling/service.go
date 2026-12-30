@@ -394,6 +394,11 @@ type admitResponse struct {
 	// UnlimitedApplied tells the gateway the request is billed under the
 	// Unlimited Plan, for its slot limit and traffic-class header.
 	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
+	// PassApplied tells the gateway the request is billed under Malibu Pass
+	// (bound 0, X-Malibu-Traffic-Class: pass).
+	PassApplied bool   `json:"pass_applied,omitempty"`
+	PassTier    string `json:"pass_tier,omitempty"`
+	PassRPM     int    `json:"pass_rpm_limit,omitempty"`
 	// UnlimitedAgents is the subscription's seat count when UnlimitedApplied
 	// (gateway runs UnlimitedAgents * UnlimitedSlotsPerSeat slots).
 	UnlimitedAgents int `json:"unlimited_agents,omitempty"`
@@ -774,6 +779,31 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 		reset := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
 		w.Header().Set("Retry-After", strconv.FormatInt(int64((reset.Sub(now)+time.Second-1)/time.Second), 10))
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", code, msg)
+	case errors.Is(err, billing.ErrPassPeriodCapReached):
+		w.Header().Set("Retry-After", "3600")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "pass_period_cap_reached",
+			"Monthly Pass usage limit reached. Enable PAYG fallback or upgrade in Malibu Console.")
+	case errors.Is(err, billing.ErrPassRollingCapReached):
+		retryAfter := int64(60)
+		window := "rolling"
+		var pe *billing.PassCapError
+		if errors.As(err, &pe) {
+			if pe.RetryAfter > 0 {
+				retryAfter = max(int64((pe.RetryAfter+time.Second-1)/time.Second), 1)
+			}
+			window = pe.Window
+		}
+		w.Header().Set("Retry-After", strconv.FormatInt(retryAfter, 10))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
+			"type":           "rate_limit_exceeded",
+			"code":           "pass_rolling_cap_reached",
+			"message":        "Pass " + window + " usage limit reached; retry after Retry-After.",
+			"window":         window,
+			"retry_after_ms": retryAfter * 1000,
+		}})
+	case errors.Is(err, billing.ErrPassSlotsBusy):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "pass_slots_busy", "Pass concurrent request limit reached; retry shortly.")
 	case errors.Is(err, billing.ErrUnlimitedSlotsBusy):
 		w.Header().Set("Retry-After", "1")
 		errObj := map[string]any{
@@ -834,6 +864,9 @@ func admitResponseFor(hold billing.RoutedHold) admitResponse {
 		PromptCacheWritePPM:         hold.PromptCacheWritePPM,
 		WholesaleApplied:            hold.WholesaleApplied,
 		UnlimitedApplied:            hold.UnlimitedApplied,
+		PassApplied:                 hold.PassApplied,
+		PassTier:                    hold.PassTier,
+		PassRPM:                     hold.PassRPM,
 		UnlimitedAgents:             hold.UnlimitedAgents,
 		UnlimitedLane:               hold.UnlimitedLane,
 		UnlimitedDailyResetMs:       hold.UnlimitedDailyResetMs,
