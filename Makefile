@@ -22,7 +22,7 @@ test-coordinator-split:
 		python3 scripts/ci/run_go_tests_parallel.py --dir coordinator --jobs 4 ./internal/$$p; done
 
 test-coordinator-rest:
-	cd coordinator && go test -timeout 30m $$(go list ./... | grep -vE '/internal/($(COORDINATOR_SPLIT))$$')
+	cd coordinator && all=$$(go list ./...) && rest=$$(echo "$$all" | grep -vE '/internal/($(COORDINATOR_SPLIT))$$') && go test -timeout 30m $$rest
 
 test-coordinator-race:
 	cd coordinator && go test -race -timeout 30m $$(go list ./... | grep -v '/internal/billing$$')
@@ -40,9 +40,14 @@ lint-coordinator:
 	}
 	cd coordinator && golangci-lint run --config=.golangci.yml ./...
 
-test-gateway:
+# CI runs the two halves as two jobs.
+test-gateway: test-gateway-rest test-gateway-router
+
+test-gateway-rest:
 	cd ehbp && go test -race -count=1 ./...
-	cd gateway && go test $$(go list ./... | grep -v '/internal/router$$')
+	cd gateway && all=$$(go list ./...) && rest=$$(echo "$$all" | grep -v '/internal/router$$') && go test $$rest
+
+test-gateway-router:
 	python3 scripts/ci/run_go_tests_parallel.py --dir gateway --jobs 4 ./internal/router
 	cd gateway && go test -race -count=1 -run 'OfflineReplay|RoutedOfflineReplay|AmbiguousAdmit|OfflineSealed' ./internal/router
 
@@ -57,7 +62,7 @@ test-ss58:
 	cd ss58 && go test -race -count=1 ./...
 
 test-integration:
-	cd test/integration && go test -race -count=1 -timeout 10m $$(go list ./... | grep -v '/macprovider-integration$$')
+	cd test/integration && all=$$(go list ./...) && rest=$$(echo "$$all" | grep -v '/macprovider-integration$$') && go test -race -count=1 -timeout 10m $$rest
 	python3 scripts/ci/run_go_tests_parallel.py --dir test/integration --jobs 3 --chunk 27 --race --timeout 10m .
 
 vet: vet-coordinator vet-gateway vet-verify vet-relayblind vet-ss58 vet-integration vet-network-harness

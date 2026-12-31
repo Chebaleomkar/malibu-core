@@ -206,7 +206,11 @@ const (
 
 func allocatePort(t *testing.T) int {
 	t.Helper()
-	nextAllocatedPort.CompareAndSwap(0, int64(allocatedPortBase+(os.Getpid()%50)*200))
+	window := os.Getpid() % 50
+	if n, err := strconv.Atoi(os.Getenv("GO_TEST_PROCESS")); err == nil {
+		window = n * 17 % 50 // processes of one run start far apart
+	}
+	nextAllocatedPort.CompareAndSwap(0, int64(allocatedPortBase+window*200))
 	for i := 0; i < allocatedPortSpan; i++ {
 		port := int(nextAllocatedPort.Add(1)-1-allocatedPortBase)%allocatedPortSpan + allocatedPortBase
 		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))

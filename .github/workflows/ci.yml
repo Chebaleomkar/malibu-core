@@ -196,9 +196,38 @@ jobs:
         if: needs.classify.outputs.pin_only != '1'
         run: make vet-gateway
 
-      - name: make test-gateway
+      - name: make test-gateway-rest
         if: needs.classify.outputs.pin_only != '1'
-        run: make test-gateway
+        run: make test-gateway-rest
+
+  gateway-router:
+    name: gateway (router tests)
+    needs: [classify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - gateway-router skipped"
+
+      - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        if: needs.classify.outputs.pin_only != '1'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: |
+            gateway/go.sum
+            relayblind/go.sum
+
+      - name: make test-gateway-router
+        if: needs.classify.outputs.pin_only != '1'
+        run: make test-gateway-router
 
   verify:
     name: verify (go vet + test)
@@ -963,6 +992,7 @@ jobs:
       - coordinator-split
       - coordinator-lint
       - gateway
+      - gateway-router
       - verify
       - relayblind
       - node
@@ -988,6 +1018,7 @@ jobs:
           COORDINATOR_SPLIT_RESULT: ${{ needs.coordinator-split.result }}
           COORDINATOR_LINT_RESULT: ${{ needs.coordinator-lint.result }}
           GATEWAY_RESULT: ${{ needs.gateway.result }}
+          GATEWAY_ROUTER_RESULT: ${{ needs.gateway-router.result }}
           PHASE7_VERIFY_RESULT: ${{ needs.verify.result }}
           RELAYBLIND_RESULT: ${{ needs.relayblind.result }}
           NODE_RESULT: ${{ needs.node.result }}
@@ -1017,6 +1048,7 @@ jobs:
           require_success "coordinator (billing + buyer tests)" "$COORDINATOR_SPLIT_RESULT"
           require_success "coordinator (golangci-lint + fmt-check)" "$COORDINATOR_LINT_RESULT"
           require_success "gateway (go vet + test)" "$GATEWAY_RESULT"
+          require_success "gateway (router tests)" "$GATEWAY_ROUTER_RESULT"
           require_success "verify (go vet + test)" "$PHASE7_VERIFY_RESULT"
           require_success "relayblind (go vet + test)" "$RELAYBLIND_RESULT"
           require_success "node (go vet + test)" "$NODE_RESULT"

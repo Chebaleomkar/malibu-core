@@ -6,7 +6,7 @@
 
 For packages whose tests run one after another in one process. The binary is
 compiled once; the names it lists are split into chunks. Nothing is retried or
-left out: the run fails unless each listed test reported exactly one result and
+left out: GO_TEST_PROCESS numbers the processes, and the run fails unless each listed test reported exactly one result and
 every process passed.
 """
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import os
 import re
 import subprocess
 import sys
@@ -27,11 +28,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 RESULT = re.compile(r"\x16--- (PASS|FAIL|SKIP): (\S+) \(([\d.]+)s\)")
 
 
-def run_chunk(binary: Path, cwd: Path, names: list[str], timeout: str) -> tuple[int, str]:
+def run_chunk(binary: Path, cwd: Path, index: int, names: list[str], timeout: str) -> tuple[int, str]:
     pattern = "^(" + "|".join(re.escape(n) for n in names) + ")$"
     proc = subprocess.run(
         [str(binary), "-test.v=test2json", "-test.paniconexit0", f"-test.timeout={timeout}", f"-test.run={pattern}"],
-        cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+        cwd=cwd, env={**os.environ, "GO_TEST_PROCESS": str(index)},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
     )
     return proc.returncode, proc.stdout
 
@@ -67,7 +69,7 @@ def main() -> int:
         slowest: list[tuple[float, str]] = []
         failed = 0
         with ThreadPoolExecutor(args.jobs) as pool:
-            for future in as_completed([pool.submit(run_chunk, binary, cwd, c, args.timeout) for c in chunks]):
+            for future in as_completed([pool.submit(run_chunk, binary, cwd, i, c, args.timeout) for i, c in enumerate(chunks)]):
                 code, output = future.result()
                 for _, name, seconds in RESULT.findall(output):
                     seen[name] += 1

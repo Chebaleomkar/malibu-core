@@ -112,9 +112,7 @@ func TestRecoverLedgerCleanBatchesUseReadDBForPreFilter(t *testing.T) {
 	store.db.SetMaxOpenConns(1)
 
 	origYield := recoverLedgerBatchYield
-	origBudget := recoverLedgerBatchBudget
 	recoverLedgerBatchYield = 0
-	recoverLedgerBatchBudget = 500 * time.Millisecond
 	var lockConn *sql.Conn
 	orphanPinned, requestPinned := false, false
 	orphanReleased, requestReleased := false, false
@@ -155,7 +153,6 @@ func TestRecoverLedgerCleanBatchesUseReadDBForPreFilter(t *testing.T) {
 	t.Cleanup(func() {
 		releaseWriter("cleanup")
 		recoverLedgerBatchYield = origYield
-		recoverLedgerBatchBudget = origBudget
 		recoverLedgerAfterClaimForTest = nil
 		recoverLedgerAfterBatchForTest = nil
 		recoverLedgerBeforeWriteTxForTest = nil
