@@ -13,6 +13,17 @@ test: test-coordinator test-gateway test-verify test-relayblind test-ss58 test-i
 test-coordinator:
 	cd coordinator && go test -timeout 30m ./...
 
+# CI runs test-coordinator as two jobs: these packages run their tests one after
+# another, so each is split over processes; everything else runs in one go test.
+COORDINATOR_SPLIT := billing|buyer
+
+test-coordinator-split:
+	set -e; for p in $$(echo '$(COORDINATOR_SPLIT)' | tr '|' ' '); do \
+		python3 scripts/ci/run_go_tests_parallel.py --dir coordinator --jobs 4 ./internal/$$p; done
+
+test-coordinator-rest:
+	cd coordinator && go test -timeout 30m $$(go list ./... | grep -vE '/internal/($(COORDINATOR_SPLIT))$$')
+
 test-coordinator-race:
 	cd coordinator && go test -race -timeout 30m $$(go list ./... | grep -v '/internal/billing$$')
 
@@ -31,7 +42,8 @@ lint-coordinator:
 
 test-gateway:
 	cd ehbp && go test -race -count=1 ./...
-	cd gateway && go test ./...
+	cd gateway && go test $$(go list ./... | grep -v '/internal/router$$')
+	python3 scripts/ci/run_go_tests_parallel.py --dir gateway --jobs 4 ./internal/router
 	cd gateway && go test -race -count=1 -run 'OfflineReplay|RoutedOfflineReplay|AmbiguousAdmit|OfflineSealed' ./internal/router
 
 test-verify:
@@ -45,7 +57,8 @@ test-ss58:
 	cd ss58 && go test -race -count=1 ./...
 
 test-integration:
-	cd test/integration && go test -race -count=1 -timeout 10m ./...
+	cd test/integration && go test -race -count=1 -timeout 10m $$(go list ./... | grep -v '/macprovider-integration$$')
+	python3 scripts/ci/run_go_tests_parallel.py --dir test/integration --jobs 3 --chunk 27 --race --timeout 10m .
 
 vet: vet-coordinator vet-gateway vet-verify vet-relayblind vet-ss58 vet-integration vet-network-harness
 

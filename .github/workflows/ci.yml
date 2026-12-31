@@ -78,9 +78,39 @@ jobs:
         if: needs.classify.outputs.pin_only != '1'
         run: make vet-coordinator
 
-      - name: make test-coordinator
+      - name: make test-coordinator-rest
         if: needs.classify.outputs.pin_only != '1'
-        run: make test-coordinator
+        run: make test-coordinator-rest
+
+  coordinator-split:
+    name: coordinator (billing + buyer tests)
+    needs: [classify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - coordinator-split skipped"
+
+      - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        if: needs.classify.outputs.pin_only != '1'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: coordinator/go.mod
+          cache-dependency-path: |
+            coordinator/go.sum
+            relayblind/go.sum
+            verify/go.sum
+
+      - name: make test-coordinator-split
+        if: needs.classify.outputs.pin_only != '1'
+        run: make test-coordinator-split
 
   coordinator-lint:
     name: coordinator (golangci-lint + fmt-check)
@@ -930,6 +960,7 @@ jobs:
     needs:
       - classify
       - coordinator
+      - coordinator-split
       - coordinator-lint
       - gateway
       - verify
@@ -954,6 +985,7 @@ jobs:
         env:
           CLASSIFY_RESULT: ${{ needs.classify.result }}
           COORDINATOR_RESULT: ${{ needs.coordinator.result }}
+          COORDINATOR_SPLIT_RESULT: ${{ needs.coordinator-split.result }}
           COORDINATOR_LINT_RESULT: ${{ needs.coordinator-lint.result }}
           GATEWAY_RESULT: ${{ needs.gateway.result }}
           PHASE7_VERIFY_RESULT: ${{ needs.verify.result }}
@@ -982,6 +1014,7 @@ jobs:
           }
           require_success "classify" "$CLASSIFY_RESULT"
           require_success "coordinator (go vet + test)" "$COORDINATOR_RESULT"
+          require_success "coordinator (billing + buyer tests)" "$COORDINATOR_SPLIT_RESULT"
           require_success "coordinator (golangci-lint + fmt-check)" "$COORDINATOR_LINT_RESULT"
           require_success "gateway (go vet + test)" "$GATEWAY_RESULT"
           require_success "verify (go vet + test)" "$PHASE7_VERIFY_RESULT"
