@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/rs/zerolog"
@@ -946,7 +946,7 @@ func TestUnlimitedWebhookAndCancelPersistSubscriptionTimestamps(t *testing.T) {
 	fake := newFakeUnlimitedStripe()
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
-	rl, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.sqlite"))
+	rl, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatalf("requestlog.Open: %v", err)
 	}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/augstar/macprovider-coordinator/internal/sourceevidence"
 	"github.com/rs/zerolog"
@@ -46,7 +47,7 @@ func TestBoundedTokenPointerClampsUntrustedRelayBlindUsage(t *testing.T) {
 // which quarantined 100% of settlements for models whose chat-template tokenization
 // exceeds len(body)/4 (Llama-3.2/3.1, gpt-oss). Regression guard for that bug.
 func TestRecordSettlementAttemptOutputNormalDoneBillableEqualsObserved(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "coordinator.db")
+	dbPath := billingtest.MigratedPath(t)
 	reqLog, err := requestlog.OpenStore(dbPath)
 	if err != nil {
 		t.Fatalf("open request log: %v", err)
@@ -116,7 +117,7 @@ func TestRecordSettlementAttemptOutputNormalDoneBillableEqualsObserved(t *testin
 // cannot reproduce the coordinator's byte-heuristic cap; capping here would
 // quarantine token-dense-prompt partial settlements the same way it did normal_done.
 func TestRecordSettlementAttemptOutputPartialPrefixBillableEqualsObserved(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "coordinator.db")
+	dbPath := billingtest.MigratedPath(t)
 	reqLog, err := requestlog.OpenStore(dbPath)
 	if err != nil {
 		t.Fatalf("open request log: %v", err)
@@ -173,7 +174,7 @@ func TestRecordSettlementAttemptOutputPartialPrefixBillableEqualsObserved(t *tes
 }
 
 func TestRecordSettlementAttemptOutputByteEstimatedBuyerCancelIsNotBillable(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "coordinator.db")
+	dbPath := billingtest.MigratedPath(t)
 	reqLog, err := requestlog.OpenStore(dbPath)
 	if err != nil {
 		t.Fatalf("open request log: %v", err)
@@ -252,7 +253,7 @@ func TestRecordSettlementAttemptOutputLoopbackUsageIsNeverCoordinatorObserved(t 
 		{"openai_compatible_loopback", billing.UsageSourceByteEstimated, false},
 	} {
 		t.Run("source="+tc.source, func(t *testing.T) {
-			dbPath := filepath.Join(t.TempDir(), "coordinator.db")
+			dbPath := billingtest.MigratedPath(t)
 			reqLog, err := requestlog.OpenStore(dbPath)
 			if err != nil {
 				t.Fatalf("open request log: %v", err)
@@ -313,7 +314,7 @@ func TestRecordSettlementAttemptOutputLoopbackUsageIsNeverCoordinatorObserved(t 
 }
 
 func TestPersistSettlementAttemptOutputRouteMirrorPressureKeepsOutputBudget(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "coordinator.db")
+	dbPath := billingtest.MigratedPath(t)
 	reqLog, err := requestlog.OpenStore(dbPath)
 	if err != nil {
 		t.Fatalf("open request log: %v", err)
@@ -384,7 +385,7 @@ func TestPersistSettlementAttemptOutputRouteMirrorPressureKeepsOutputBudget(t *t
 }
 
 func TestPersistSettlementAttemptOutputRouteMirrorIntegrityFailsClosed(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "coordinator.db")
+	dbPath := billingtest.MigratedPath(t)
 	reqLog, err := requestlog.OpenStore(dbPath)
 	if err != nil {
 		t.Fatalf("open request log: %v", err)
@@ -438,7 +439,7 @@ func TestPersistSettlementAttemptOutputFailsWhenJournalAndProjectionAreMissing(t
 	}
 	t.Cleanup(func() { settlementOutputWriteContextForTest = prev })
 
-	dbPath := filepath.Join(t.TempDir(), "coordinator.db")
+	dbPath := billingtest.MigratedPath(t)
 	reqLog, err := requestlog.OpenStore(dbPath)
 	if err != nil {
 		t.Fatal(err)

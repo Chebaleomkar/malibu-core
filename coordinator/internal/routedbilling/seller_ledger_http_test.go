@@ -7,12 +7,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 )
@@ -45,7 +45,7 @@ func doSLReq(t *testing.T, svc http.Handler, m, tok, p string, body any) *httpte
 }
 
 func TestSellerLedgerHTTPRoutesAndLifecycle(t *testing.T) {
-	rs, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "sl.db"))
+	rs, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestSellerLedgerHTTPRoutesAndLifecycle(t *testing.T) {
 }
 
 func TestSellerLedgerHTTPTracksAndAuth(t *testing.T) {
-	rs, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "sl2.db"))
+	rs, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

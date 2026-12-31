@@ -75,7 +75,7 @@ func warmNotLoadedRelay(evicted *atomic.Bool, dispatches *atomic.Int32) buyer.Re
 
 func warmBillingServer(t *testing.T, registry *pool.Registry, relay buyer.RelayFunc) (*buyer.Server, string) {
 	t.Helper()
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {

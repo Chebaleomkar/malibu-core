@@ -185,7 +185,7 @@ func newEnforceHTTPServer(t *testing.T, upstreams ...http.HandlerFunc) (*buyer.S
 	}, zerolog.Nop()); err != nil {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	store, err := billing.NewStore(reqLog.DB())
 	if err != nil {

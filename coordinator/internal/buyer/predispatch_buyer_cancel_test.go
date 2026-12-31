@@ -35,7 +35,7 @@ func TestBuyerCancelBeforeProviderAcceptsIsNotAProviderDisconnect(t *testing.T) 
 		{"streaming timeout", "true", providerws.ErrRelayTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reqLog, dbPath := openBuyerRequestLog(t)
+			reqLog, dbPath := openBuyerBillingLog(t)
 			defer reqLog.Close()
 			store, err := billing.NewStore(reqLog.DB())
 			if err != nil {

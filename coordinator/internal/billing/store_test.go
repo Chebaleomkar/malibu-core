@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil/sqlitetest"
 	_ "modernc.org/sqlite"
 )
 
@@ -2589,10 +2590,22 @@ func TestNextMondayUTC(t *testing.T) {
 	}
 }
 
+// migratedPath is billingtest.MigratedPath, which this package cannot import.
+var migratedPath = sqlitetest.MigratedPath(func(path string) error {
+	requests, err := requestlog.OpenStore(path)
+	if err != nil {
+		return err
+	}
+	if _, err := NewStore(requests.DB()); err != nil {
+		_ = requests.Close()
+		return err
+	}
+	return requests.Close()
+})
+
 func newRequestAndBillingStores(t *testing.T) (*requestlog.Store, *Store) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "test.db")
-	reqStore, err := requestlog.OpenStore(path)
+	reqStore, err := requestlog.OpenStore(migratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -42,7 +42,7 @@ func TestRouteSnapshotsPersistBeforeDispatchAndRetryAttempts(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -225,7 +225,7 @@ func TestRouteSnapshotLegacyGuardRunsOnceAtInsertBoundary(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -293,7 +293,7 @@ func TestRouteSnapshotPendingDeadlineUsesDedicatedKeyNotRecoveryGrace(t *testing
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -359,7 +359,7 @@ func TestSettlementOutputDoesNotUseV04ReceiptTerminalTimestamp(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -453,7 +453,7 @@ func TestWSTunneledNonStreamingEmitsInternalSettlementHeaders(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -531,7 +531,7 @@ func TestSettlementOutputUsesBoundedTerminalTimestampHeader(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -590,7 +590,7 @@ func TestStreamingSettlementOutputPersistsOpenAICompatibleSSE(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -707,7 +707,7 @@ func TestRouteSnapshotFailsClosedOnTier2AdmissionConflictInObserveMode(t *testin
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -774,7 +774,7 @@ func TestRouteSnapshotSkippedForNonSettlementCapableModelHash(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -836,7 +836,7 @@ func TestBYOMCatalogPricedIsHiddenFromDefaultPaidModelsAndRouting(t *testing.T) 
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -930,7 +930,7 @@ func TestBYOMNonSettlementStatesAreHiddenFromDefaultPaidModelsAndRouting(t *test
 				t.Fatalf("tier2.Configure: %v", err)
 			}
 
-			reqLog, dbPath := openBuyerRequestLog(t)
+			reqLog, dbPath := openBuyerBillingLog(t)
 			t.Cleanup(func() { _ = reqLog.Close() })
 			billingStore, err := billing.NewStore(reqLog.DB())
 			if err != nil {
@@ -1071,7 +1071,7 @@ func TestBYOMSettlementCapableBindsAdmissionEventIntoRouteSnapshot(t *testing.T)
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -1146,7 +1146,7 @@ func TestBYOMSettlementCapableRequiresValidReceiptKeyBeforeRouting(t *testing.T)
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -1217,7 +1217,7 @@ func TestBYOMCatalogKeyMismatchFailsClosed(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -1284,7 +1284,7 @@ func TestBYOMReadmissionRotatesRouteSnapshotAdmissionEvent(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -1381,7 +1381,7 @@ func TestRouteSnapshotSkippedForUppercaseModelHash(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -1443,7 +1443,7 @@ func TestRouteSnapshotObserveStorePressureStillDispatches(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -1526,7 +1526,7 @@ func TestRouteSnapshotEnforceStorePressureStillDispatches(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -1634,7 +1634,7 @@ func TestRouteSnapshotLegacyGuardStorePressureStillDispatches(t *testing.T) {
 				t.Fatalf("tier2.Configure: %v", err)
 			}
 
-			reqLog, dbPath := openBuyerRequestLog(t)
+			reqLog, dbPath := openBuyerBillingLog(t)
 			t.Cleanup(func() { _ = reqLog.Close() })
 			billingStore, err := billing.NewStore(reqLog.DB())
 			if err != nil {
@@ -1719,7 +1719,7 @@ func TestRouteSnapshotEnforceFailsClosedWithoutValidReceiptKey(t *testing.T) {
 				t.Fatalf("tier2.Configure: %v", err)
 			}
 
-			reqLog, dbPath := openBuyerRequestLog(t)
+			reqLog, dbPath := openBuyerBillingLog(t)
 			t.Cleanup(func() { _ = reqLog.Close() })
 			billingStore, err := billing.NewStore(reqLog.DB())
 			if err != nil {
@@ -1793,7 +1793,7 @@ func TestRouteSnapshotEnforceExcludesSessionWithoutCatalogMaterial(t *testing.T)
 					t.Fatalf("tier2.Configure: %v", err)
 				}
 			}
-			reqLog, dbPath := openBuyerRequestLog(t)
+			reqLog, dbPath := openBuyerBillingLog(t)
 			t.Cleanup(func() { _ = reqLog.Close() })
 			billingStore, err := billing.NewStore(reqLog.DB())
 			if err != nil {
@@ -1856,7 +1856,7 @@ func TestMalformedNonStreamingOutputPersistsUnavailableEvidence(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -1909,7 +1909,7 @@ func TestUnavailableOutputAfterPrefixKeepsEmptyRange(t *testing.T) {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {

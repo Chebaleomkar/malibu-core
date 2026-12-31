@@ -87,7 +87,7 @@ func TestBuyerEHBPSettlementRouteSnapshotEnforceMode(t *testing.T) {
 	}, zerolog.Nop()); err != nil {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
-	reqLog, _ := openBuyerRequestLog(t)
+	reqLog, _ := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	store, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -230,7 +230,7 @@ func TestBuyerEHBPCancelConservativeSettlementWithLateFrame(t *testing.T) {
 	}, zerolog.Nop()); err != nil {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
-	reqLog, _ := openBuyerRequestLog(t)
+	reqLog, _ := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	store, err := billing.NewStore(reqLog.DB())
 	if err != nil {

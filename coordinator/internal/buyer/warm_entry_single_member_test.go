@@ -121,7 +121,7 @@ func TestWarmSetOfOneRouteSnapshotFlagIsZero(t *testing.T) {
 	if err := tier2.Configure(config.Tier2Config{ObserveEnabled: true, CatalogPath: writeRouteSnapshotCatalog(t, raw), CatalogPublicKey: pubkey}, zerolog.Nop()); err != nil {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -181,7 +181,7 @@ func TestWarmSecondMemberRouteSnapshotFlagFollowsMultiModel(t *testing.T) {
 			if err := tier2.Configure(config.Tier2Config{ObserveEnabled: true, CatalogPath: writeRouteSnapshotCatalog(t, raw), CatalogPublicKey: pubkey}, zerolog.Nop()); err != nil {
 				t.Fatalf("tier2.Configure: %v", err)
 			}
-			reqLog, dbPath := openBuyerRequestLog(t)
+			reqLog, dbPath := openBuyerBillingLog(t)
 			t.Cleanup(func() { _ = reqLog.Close() })
 			billingStore, err := billing.NewStore(reqLog.DB())
 			if err != nil {

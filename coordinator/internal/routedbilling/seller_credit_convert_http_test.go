@@ -3,16 +3,16 @@ package routedbilling
 import (
 	"context"
 	"net/http"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 )
 
 func TestSellerLedgerHTTPConvertCredits(t *testing.T) {
-	rs, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "sl-conv.db"))
+	rs, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatalf("requestlog.OpenStore: %v", err)
 	}

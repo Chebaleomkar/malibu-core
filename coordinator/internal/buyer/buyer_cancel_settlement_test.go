@@ -111,7 +111,7 @@ func newBuyerCancelHarnessForModel(t *testing.T, catalogID, modelID string, tool
 	}, zerolog.Nop()); err != nil {
 		t.Fatalf("tier2.Configure: %v", err)
 	}
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	store, err := billing.NewStore(reqLog.DB())
 	if err != nil {

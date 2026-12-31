@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/buyer"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/fleetcache"
@@ -3073,7 +3074,7 @@ func TestSuccessfulNonStreamingBillingClampsInflatedProviderCompletion(t *testin
 	}))
 	defer upstream.Close()
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -3125,7 +3126,7 @@ func TestNonStreamingCompletesIncompleteProviderUsageBeforeForwarding(t *testing
 	}))
 	defer upstream.Close()
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -3195,7 +3196,7 @@ func TestStreamingBillingMergesLaterPartialUsageWithPriorPrompt(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -3246,7 +3247,7 @@ func TestStreamingOutputExceededAfterObservedUsagePaysZeroProviderCredits(t *tes
 	}))
 	defer upstream.Close()
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -3325,7 +3326,7 @@ func TestStreamingBillingLatchesInvalidCachedPromptTokensAfterLaterValidUsage(t 
 	}))
 	defer upstream.Close()
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -3378,7 +3379,7 @@ func TestNonStreamingBillingDiscountsCachedPromptTokensOnlyOnStickyHit(t *testin
 	}))
 	defer upstream.Close()
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -3460,7 +3461,7 @@ func TestNonStreamingBillingDiscountsCachedPromptTokensOnSingleProviderStickyHit
 	}))
 	defer upstream.Close()
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -3712,7 +3713,7 @@ func TestNonStreamingBillingQuarantinesCachedPromptTokensWhenStickyProviderPrefl
 	}))
 	defer p2Upstream.Close()
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -3798,7 +3799,7 @@ func TestNonStreamingBillingQuarantinesPositiveCachedPromptTokensWithoutStickyHi
 	}))
 	defer upstream.Close()
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -3846,7 +3847,7 @@ func TestNonStreamingBillingCreditsAutoPrefixCachedTokens(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -3945,7 +3946,7 @@ func TestRawHTTPStreamingBuyerCancelDoesNotBreakerFaultProvider(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -7791,7 +7792,18 @@ type requestLogQueueWaitRow struct {
 
 func openBuyerRequestLog(t *testing.T) (*requestlog.Store, string) {
 	t.Helper()
-	dbPath := filepath.Join(t.TempDir(), "coordinator.db")
+	return openBuyerRequestLogAt(t, filepath.Join(t.TempDir(), "coordinator.db"))
+}
+
+// openBuyerBillingLog is openBuyerRequestLog for tests that go on to call
+// billing.NewStore: the billing schema is already in the file.
+func openBuyerBillingLog(t *testing.T) (*requestlog.Store, string) {
+	t.Helper()
+	return openBuyerRequestLogAt(t, billingtest.MigratedPath(t))
+}
+
+func openBuyerRequestLogAt(t *testing.T, dbPath string) (*requestlog.Store, string) {
+	t.Helper()
 	store, err := requestlog.OpenStore(dbPath)
 	if err != nil {
 		t.Fatalf("open request log: %v", err)

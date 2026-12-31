@@ -102,7 +102,7 @@ func TestSettlementInternalRequestHeaderIsCoordinatorOwnedBeforeStreamEOF(t *tes
 }
 
 func TestSettlementFinalityRequiredInternalRequestQueryFailsClosed(t *testing.T) {
-	reqLog, _ := openBuyerRequestLog(t)
+	reqLog, _ := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	store, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -143,7 +143,7 @@ func TestSettlementFinalityRequiredInternalRequestQueryFailsClosed(t *testing.T)
 // carries the same binding and envelope digests; an unknown attempt is not
 // found, and a malformed lookup is rejected.
 func TestSettlementFinalityRelayBlindCoverageLookup(t *testing.T) {
-	reqLog, _ := openBuyerRequestLog(t)
+	reqLog, _ := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	store, err := billing.NewStore(reqLog.DB())
 	if err != nil {

@@ -30,7 +30,7 @@ type spec042LabelHarness struct {
 func newSpec042LabelHarness(t *testing.T, launchEnvironment string, productionCoordinator bool) spec042LabelHarness {
 	t.Helper()
 	configureRouteSnapshotCatalog(t, "trusted-pool-labels-catalog")
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {

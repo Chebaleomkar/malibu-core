@@ -4,11 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/rs/zerolog"
@@ -16,7 +16,7 @@ import (
 
 func mediaRateCardTestStore(t *testing.T, card config.MediaRateCard) *billing.Store {
 	t.Helper()
-	reqLog, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "coordinator.db"))
+	reqLog, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatalf("open request log: %v", err)
 	}

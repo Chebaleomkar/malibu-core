@@ -4,12 +4,12 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
@@ -22,7 +22,7 @@ import (
 // settlement_attempt_outputs row.
 func settlementLegServer(t *testing.T) *Server {
 	t.Helper()
-	reqLog, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "coordinator.db"))
+	reqLog, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatalf("requestlog.OpenStore: %v", err)
 	}
