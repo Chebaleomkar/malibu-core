@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
@@ -169,6 +171,7 @@ const (
 	unlimitedLongWaitsPath       = "/internal/plans/unlimited/long-waits"
 	planNonRenewalNoticesPath    = "/internal/plans/non-renewal-notices"
 	passNonstopNoticesPath       = "/internal/plans/pass-nonstop-notices"
+	passWaitlistNoticesPath      = "/internal/plans/pass-waitlist-notices"
 	unlimitedNudgeMaxRespBytes   = 1 << 20
 
 	// unlimitedRenewalReminderMinutes before the end the reminder goes out.
@@ -450,6 +453,107 @@ func (s *Server) fetchPassNonstopNotices(ctx context.Context, afterID int64, lim
 	return out.Notices, err
 }
 
+// RunPassWaitlistNotifier emails people on the Pass waitlist until ctx ends.
+// Returns at once when notifications are disabled or pass_waitlist_disabled is
+// true.
+func (s *Server) RunPassWaitlistNotifier(ctx context.Context) {
+	cfg := s.cfg.Notifications
+	if !cfg.Enabled || cfg.PassWaitlistDisabled {
+		return
+	}
+	// A seat to buy is urgent, so its emails do not wait behind the others.
+	var wg sync.WaitGroup
+	for _, kind := range []string{"sale", "other"} {
+		wg.Go(func() {
+			s.runTransactionalMail(ctx, "pass waitlist "+kind, func(store notifications.PaymentEmailStore, sender notifications.Sender, lookup notifications.PaymentRecipientLookup) (*notifications.PaymentEmailRunner, error) {
+				return notifications.NewPassWaitlistRunner(cfg, store, sender, s.passWaitlistNoticesFetcher(kind), s.checkPassWaitlist, lookup, s.notificationsPaused)
+			})
+		})
+	}
+	wg.Go(func() { s.runPassWaitlistChecks(ctx) })
+	wg.Wait()
+}
+
+const (
+	passWaitlistCheckDelay = time.Minute
+	passWaitlistCheckEvery = 6 * time.Hour
+	passWaitlistCheckRetry = 10 * time.Minute
+	passWaitlistCheckPause = 200 * time.Millisecond
+)
+
+// runPassWaitlistChecks looks again at everyone who waits without a number: a
+// GitHub account gets older, and pay-as-you-go use grows.
+func (s *Server) runPassWaitlistChecks(ctx context.Context) {
+	wait := passWaitlistCheckDelay
+	for sleepContext(ctx, wait) {
+		n, err := s.checkPassWaitlistAll(ctx, passWaitlistCheckPause)
+		if err != nil && ctx.Err() == nil {
+			slog.Warn("pass waitlist: checks stopped", "checked", n, "error", err)
+		}
+		wait = passWaitlistCheckWait(n, err)
+	}
+}
+
+// passWaitlistCheckWait tries again soon when the round did not finish, or when
+// it found nobody, as while the line is off.
+func passWaitlistCheckWait(checked int, err error) time.Duration {
+	if err != nil || checked == 0 {
+		return passWaitlistCheckRetry
+	}
+	return passWaitlistCheckEvery
+}
+
+func (s *Server) checkPassWaitlistAll(ctx context.Context, pause time.Duration) (int, error) {
+	const limit = 100
+	fetch, n, failed, afterID := s.passWaitlistNoticesFetcher("check"), 0, 0, int64(0)
+	for {
+		page, err := fetch(ctx, afterID, limit)
+		if err != nil {
+			return n, err
+		}
+		for _, p := range page {
+			if s.notificationsPaused() {
+				return n, errors.New("service paused")
+			}
+			if !sleepContext(ctx, pause) {
+				return n, ctx.Err()
+			}
+			if !s.checkPassWaitlist(ctx, p.AccountID) {
+				failed++
+			}
+			n, afterID = n+1, max(afterID, p.ID)
+		}
+		if len(page) < limit {
+			// A few accounts that cannot be checked do not repeat the whole round.
+			if failed*2 > n {
+				return n, fmt.Errorf("%d of %d checks failed", failed, n)
+			}
+			return n, nil
+		}
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (s *Server) passWaitlistNoticesFetcher(kind string) notifications.PassWaitlistFetcher {
+	return func(ctx context.Context, afterID int64, limit int) ([]notifications.PassWaitlistNotice, error) {
+		var out struct {
+			Notices []notifications.PassWaitlistNotice `json:"notices"`
+		}
+		err := s.fetchUnlimitedMailPage(ctx, passWaitlistNoticesPath, url.Values{"kind": {kind}}, afterID, limit, &out)
+		return out.Notices, err
+	}
+}
+
 // runTransactionalMail builds and runs one transactional email poller.
 func (s *Server) runTransactionalMail(ctx context.Context, name string, build func(notifications.PaymentEmailStore, notifications.Sender, notifications.PaymentRecipientLookup) (*notifications.PaymentEmailRunner, error)) {
 	cfg := s.cfg.Notifications
@@ -560,7 +664,7 @@ func (s *Server) lookupPaymentRecipient(ctx context.Context, accountID string, u
 			return notifications.PaymentRecipient{Email: id.Email, Eligible: true}, nil
 		}
 	}
-	return notifications.PaymentRecipient{}, nil
+	return notifications.PaymentRecipient{NoEmail: true}, nil
 }
 
 // unsubscribeBodyLimit bounds the RFC 8058 POST body

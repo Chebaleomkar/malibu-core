@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 const (
@@ -24,6 +25,80 @@ type PassPlanConfig struct {
 	ReputationGate    PassReputationGateCfg `yaml:"reputation_gate"`
 	Radar             PassRadarConfig       `yaml:"radar"`
 	AbusePacing       PassAbusePacingConfig `yaml:"abuse_pacing"`
+	// Line turns the waitlist into a line (SPEC-005 §2.1m).
+	Line PassWaitlistLineConfig `yaml:"waitlist_line"`
+}
+
+// PassWaitlistLineConfig governs the Pass waitlist as a line: friends who join
+// through someone's link move that person up, and free seats are sold in sales in
+// which the front of the line goes first. Outside a sale nothing is sold.
+type PassWaitlistLineConfig struct {
+	Enabled         bool           `yaml:"enabled"`
+	PlacesPerFriend int            `yaml:"places_per_friend"`
+	MaxFriends      int            `yaml:"max_friends"`
+	Sale            PassSaleConfig `yaml:"sale"`
+}
+
+// PassSaleConfig plans one sale. StartsAt also names it: a new time is a new
+// sale, and an empty one ends the current sale.
+type PassSaleConfig struct {
+	StartsAt string `yaml:"starts_at"` // RFC 3339
+	// GuaranteedHours is how long the first numbers have a seat kept for them;
+	// in the LineHours after that the whole line may buy the seats that are left.
+	GuaranteedHours int           `yaml:"guaranteed_hours"`
+	LineHours       int           `yaml:"line_hours"`
+	Pass            PassSaleSeats `yaml:"pass"`
+	PassPlus        PassSaleSeats `yaml:"pass_plus"`
+}
+
+// PassSaleSeats splits a tier's seats in a sale. With both zero it is not sold.
+type PassSaleSeats struct {
+	WaitlistSeats int `yaml:"waitlist_seats"`
+	OpenSeats     int `yaml:"open_seats"`
+}
+
+// Start returns when the sale starts, and false when none is planned.
+func (c PassSaleConfig) Start() (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(c.StartsAt))
+	return t.UTC(), err == nil
+}
+
+// Tier returns the seats of tier in the sale.
+func (c PassSaleConfig) Tier(tier string) PassSaleSeats {
+	if tier == "pass_plus" {
+		return c.PassPlus
+	}
+	return c.Pass
+}
+
+func (l PassWaitlistLineConfig) validate() error {
+	for _, f := range []struct {
+		name       string
+		v, min, mx int
+	}{
+		{"places_per_friend", l.PlacesPerFriend, 1, 1000},
+		{"max_friends", l.MaxFriends, 1, 100},
+		{"sale.guaranteed_hours", l.Sale.GuaranteedHours, 1, 168},
+		{"sale.line_hours", l.Sale.LineHours, 1, 168},
+		{"sale.pass.waitlist_seats", l.Sale.Pass.WaitlistSeats, 0, 100_000},
+		{"sale.pass.open_seats", l.Sale.Pass.OpenSeats, 0, 100_000},
+		{"sale.pass_plus.waitlist_seats", l.Sale.PassPlus.WaitlistSeats, 0, 100_000},
+		{"sale.pass_plus.open_seats", l.Sale.PassPlus.OpenSeats, 0, 100_000},
+	} {
+		if f.v < f.min || f.v > f.mx {
+			return fmt.Errorf("pass_plan.waitlist_line.%s must be in [%d, %d]", f.name, f.min, f.mx)
+		}
+	}
+	if strings.TrimSpace(l.Sale.StartsAt) == "" {
+		return nil
+	}
+	if _, ok := l.Sale.Start(); !ok {
+		return fmt.Errorf("pass_plan.waitlist_line.sale.starts_at must be an RFC 3339 time")
+	}
+	if l.Sale.Pass.WaitlistSeats+l.Sale.Pass.OpenSeats+l.Sale.PassPlus.WaitlistSeats+l.Sale.PassPlus.OpenSeats == 0 {
+		return fmt.Errorf("pass_plan.waitlist_line.sale needs seats when starts_at is set")
+	}
+	return nil
 }
 
 // PassAbusePacingConfig governs silent progressive slow-lane pacing and
@@ -256,6 +331,7 @@ func DefaultPassPlanConfig() PassPlanConfig {
 			AutoNonRenewOnDeep:      true,
 			Nonstop:                 PassNonstopConfig{Mode: PassNonstopOff},
 		},
+		Line: PassWaitlistLineConfig{PlacesPerFriend: 10, MaxFriends: 5, Sale: PassSaleConfig{GuaranteedHours: 24, LineHours: 24}},
 	}
 }
 
@@ -341,6 +417,17 @@ func (c Config) validatePassPlan() error {
 	}
 	if err := ap.Nonstop.validate(); err != nil {
 		return err
+	}
+	if err := p.Line.validate(); err != nil {
+		return err
+	}
+	if _, planned := p.Line.Sale.Start(); planned && p.Line.Enabled {
+		for _, tier := range []string{PassTierStandard, PassTierPlus} {
+			t, _ := p.TierConfig(tier)
+			if s := p.Line.Sale.Tier(tier); s.WaitlistSeats+s.OpenSeats > t.MaxActiveSubscribers {
+				return fmt.Errorf("pass_plan.waitlist_line.sale.%s has more seats than tiers.%s.max_active_subscribers", tier, tier)
+			}
+		}
 	}
 	if ap.SoftScoreThreshold < 1 || ap.SoftScoreThreshold > 100 || ap.DeepScoreThreshold <= ap.SoftScoreThreshold || ap.DeepScoreThreshold > 100 {
 		return fmt.Errorf("pass_plan.abuse_pacing score thresholds invalid")

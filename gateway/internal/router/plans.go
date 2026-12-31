@@ -66,9 +66,17 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 		rpmLimit = plansMeRateLimitRPM
 	case "subscribe", "cancel",
 		"unlimited/checkout", "unlimited/cancel", "unlimited/resume", "unlimited/seats", "unlimited/portal", "unlimited/activate",
-		"pass/checkout", "pass/cancel", "pass/waitlist":
+		"pass/checkout", "pass/cancel":
 		method = http.MethodPost
 		rpmLimit = plansMutateLimitRPM
+	case "pass/waitlist":
+		// GET the account's place in the line, or POST to join it.
+		method = http.MethodPost
+		rpmLimit = plansMutateLimitRPM
+		if r.Method == http.MethodGet {
+			method = http.MethodGet
+			rpmLimit = plansMeRateLimitRPM
+		}
 	case "pass/payg-fallback":
 		method = http.MethodPost
 		rpmLimit = plansMutateLimitRPM
@@ -93,6 +101,8 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 			allow = "GET, PUT"
 		} else if route == "pass/payg-fallback" {
 			allow = "POST, PUT"
+		} else if route == "pass/waitlist" {
+			allow = "GET, POST"
 		}
 		w.Header().Set("Allow", allow)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -189,6 +199,12 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 				extraHeaders[plansBuyerClientIPHeader] = addr.Unmap().String()
 			}
 		}
+	}
+	if route == "pass/waitlist" {
+		if extraHeaders == nil {
+			extraHeaders = map[string]string{}
+		}
+		s.addPassWaitlistFacts(r.Context(), extraHeaders, validation.AccountID, requestID(r))
 	}
 	if route == "unlimited/checkout" {
 		if bodyHasPromoCode(body) && !s.promoGate(r.Context(), w, validation.AccountID) {
@@ -388,7 +404,7 @@ func (s *Server) handlePublicPlansCatalog(w http.ResponseWriter, r *http.Request
 		cached := s.plansCatalogPayload
 		s.plansCatalogMu.RUnlock()
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "public, max-age=300")
+		w.Header().Set("Cache-Control", plansCatalogCacheControl(cached, now))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(cached)
 		return
@@ -421,12 +437,51 @@ func (s *Server) handlePublicPlansCatalog(w http.ResponseWriter, r *http.Request
 		copied := append([]byte(nil), payload...)
 		s.plansCatalogMu.Lock()
 		s.plansCatalogPayload = copied
-		s.plansCatalogExpiresAt = now.Add(plansCatalogCacheTTL)
+		s.plansCatalogExpiresAt = now.Add(plansCatalogTTL(copied, now))
 		s.plansCatalogMu.Unlock()
-		w.Header().Set("Cache-Control", "public, max-age=300")
+		w.Header().Set("Cache-Control", plansCatalogCacheControl(copied, now))
 	} else {
 		setNoStoreHeaders(w.Header())
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(payload)
+}
+
+const (
+	plansCatalogSaleTTL = 30 * time.Second
+	plansCatalogMinTTL  = 10 * time.Second
+)
+
+// plansCatalogTTL is how long a catalog may be served. A Pass sale changes at
+// known times, and its seats go fast, so a catalog is not kept across a step of
+// a sale, and only briefly while one runs or is about to open.
+func plansCatalogTTL(payload []byte, now time.Time) time.Duration {
+	var c struct {
+		Pass struct {
+			Tiers []struct {
+				Sale *struct {
+					Phase    string    `json:"phase"`
+					StartsAt time.Time `json:"starts_at_utc"`
+				} `json:"sale"`
+			} `json:"tiers"`
+		} `json:"pass"`
+	}
+	ttl := plansCatalogCacheTTL
+	if json.Unmarshal(payload, &c) != nil {
+		return ttl
+	}
+	for _, t := range c.Pass.Tiers {
+		switch {
+		case t.Sale == nil:
+		case t.Sale.Phase == "planned" && t.Sale.StartsAt.After(now):
+			ttl = min(ttl, t.Sale.StartsAt.Sub(now))
+		default:
+			ttl = min(ttl, plansCatalogSaleTTL)
+		}
+	}
+	return max(ttl, plansCatalogMinTTL)
+}
+
+func plansCatalogCacheControl(payload []byte, now time.Time) string {
+	return "public, max-age=" + strconv.Itoa(int(plansCatalogTTL(payload, now).Seconds()))
 }

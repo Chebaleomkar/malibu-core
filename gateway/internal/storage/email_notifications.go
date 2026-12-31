@@ -14,6 +14,12 @@ const (
 	EmailTemplatePaymentUnlimitedConfirmed    = "payment_unlimited_confirmed"
 	EmailTemplatePlanNonRenewal               = "plan_non_renewal"
 	EmailTemplatePassNonstop                  = "pass_nonstop_slowdown"
+	EmailTemplatePassWaitlistJoined           = "pass_waitlist_joined"
+	EmailTemplatePassWaitlistFriend           = "pass_waitlist_friend"
+	EmailTemplatePassWaitlistOffer            = "pass_waitlist_offer"
+	EmailTemplatePassWaitlistConnect          = "pass_waitlist_connect"
+	EmailTemplatePassWaitlistConnectReminder  = "pass_waitlist_connect_reminder"
+	EmailTemplatePassWaitlistSale             = "pass_waitlist_sale"
 
 	EmailStatusClaimed = "claimed"
 	EmailStatusSent    = "sent"
