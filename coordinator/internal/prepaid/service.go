@@ -217,9 +217,16 @@ type Service struct {
 	cardLookups sync.Mutex
 	// trialCards allows one trial card pass at a time and guards
 	// trialCardsRetryAt, before which no pass runs after a failure.
-	trialCards          sync.Mutex
-	trialCardsRetryAt   time.Time
-	passRadarSync       sync.Mutex
+	trialCards        sync.Mutex
+	trialCardsRetryAt time.Time
+	passRadarSync     sync.Mutex
+	// planStops allows one pass over unfinished plan stops at a time and
+	// guards planStopsRetryAt and planStopsCursor.
+	planStops        sync.Mutex
+	planStopsRetryAt time.Time
+	planStopsCursor  billing.UnfinishedPlanStop
+	// passStopLocks serializes Pass stop calls per account.
+	passStopLocks       sync.Map
 	passCheckoutLimiter passCheckoutRateLimiter
 	background          sync.WaitGroup
 	cardHoldReport      sync.Mutex
@@ -411,6 +418,7 @@ func (s *Service) tick(ctx context.Context) {
 		s.startCardLookups(ctx, ss)
 		s.startTrialCardListing(ctx)
 		s.startPassCardRadarSync(ctx)
+		s.startPlanStopRetry(ctx)
 		s.reconcileAutoRecharges(ctx, ss)
 	}
 	if cs, ok := s.store.(AccountClosureStore); ok {

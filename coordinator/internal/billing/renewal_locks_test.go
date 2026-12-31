@@ -452,6 +452,89 @@ func TestPlanNonRenewalNoticesQueryPlan(t *testing.T) {
 	}
 }
 
+// Both parameters of unfinishedPlanStopsSQL: a period paid from balance is
+// unfinished while it runs, and the limit is that of the whole list.
+func TestUnfinishedPlanStopsPeriodAndLimit(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	end := now.Add(time.Hour)
+	for _, acct := range []string{"a", "b"} {
+		mustExecTest(t, store, `INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, period_start_ms, period_end_ms, created_at_utc) VALUES (?, 'unlimited', 'subscribe', 'm', 1, 1, ?, ?)`, acct, end.UnixMilli(), now.Format(time.RFC3339Nano))
+		if _, err := store.BanSubscriptions(context.Background(), acct, "terms", now, PlanLock{"unlimited", RenewalLockModeNow, ""}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		at          time.Time
+		limit, want int
+	}{{now, 10, 2}, {now, 1, 1}, {end, 10, 0}} {
+		if got, err := store.UnfinishedPlanStops(context.Background(), tc.limit, tc.at); err != nil || len(got) != tc.want {
+			t.Fatalf("%+v: %+v %v", tc, got, err)
+		}
+	}
+	// Cursor pagination reaches past the limit without starvation.
+	p1, err := store.UnfinishedPlanStopsAfter(context.Background(), UnfinishedPlanStop{}, 1, now)
+	if err != nil || len(p1) != 1 || p1[0].AccountID != "a" {
+		t.Fatalf("page 1: %+v %v", p1, err)
+	}
+	p2, err := store.UnfinishedPlanStopsAfter(context.Background(), p1[0], 1, now)
+	if err != nil || len(p2) != 1 || p2[0].AccountID != "b" {
+		t.Fatalf("page 2: %+v %v", p2, err)
+	}
+	p3, err := store.UnfinishedPlanStopsAfter(context.Background(), p2[0], 1, now)
+	if err != nil || len(p3) != 0 {
+		t.Fatalf("page 3: %+v %v", p3, err)
+	}
+}
+
+func TestUnfinishedPlanStopsTimestampAndPassJoin(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	whole := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	subsec := whole.Add(100 * time.Millisecond)
+	end := whole.Add(time.Hour)
+	// Same-second 0ns period vs 100ms lock must still be found (RFC3339Nano '.' < 'Z').
+	mustExecTest(t, store, `INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, period_start_ms, period_end_ms, created_at_utc) VALUES ('acct_ts', 'unlimited', 'subscribe', 'm', 1, 1, ?, ?)`, end.UnixMilli(), whole.Format(time.RFC3339Nano))
+	if _, err := store.BanSubscriptions(ctx, "acct_ts", "terms", subsec, PlanLock{"unlimited", RenewalLockModeNow, ""}); err != nil {
+		t.Fatal(err)
+	}
+	// Pass now lock with stale subscription ID must still find the live Pass row on the same account.
+	mustExecTest(t, store, `INSERT INTO pass_subscriptions (account_id, stripe_customer_id, stripe_subscription_id, tier, status, cancel_at_period_end, first_period_start_ms, current_period_end_ms, created_at_utc, updated_at_utc) VALUES ('acct_ps', 'cus_ps', 'sub_new', 'pass', 'active', 0, 1, ?, ?, ?)`, end.UnixMilli(), whole.Format(time.RFC3339Nano), whole.Format(time.RFC3339Nano))
+	if _, err := store.BanSubscriptions(ctx, "acct_ps", "terms", subsec, PlanLock{"pass", RenewalLockModeNow, "sub_old"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.UnfinishedPlanStops(ctx, 10, subsec)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %+v err %v", got, err)
+	}
+	if got[0].AccountID != "acct_ps" || got[0].Mode != RenewalLockModeNow || got[0].StripeSubscriptionID != "sub_new" {
+		t.Fatalf("pass arm: %+v", got[0])
+	}
+	if got[1].AccountID != "acct_ts" || got[1].Mode != RenewalLockModeNow {
+		t.Fatalf("unlimited arm: %+v", got[1])
+	}
+}
+
+func TestLockPlanRenewalForBanRejectsReleasedBan(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	banID, changed, err := store.BanSubscriptionsWithID(ctx, "acct_ban", "terms", now)
+	if err != nil || !changed || banID <= 0 {
+		t.Fatalf("ban: id=%d changed=%v err=%v", banID, changed, err)
+	}
+	if _, err := store.UnbanSubscriptions(ctx, "acct_ban", "mistake", now); err != nil {
+		t.Fatal(err)
+	}
+	locked, lChanged, err := store.LockPlanRenewalForBan(ctx, "acct_ban", "unlimited", RenewalLockModeNow, "sub_1", "terms", banID, now)
+	if err != nil || locked || lChanged {
+		t.Fatalf("expected no lock after unban: locked=%v changed=%v err=%v", locked, lChanged, err)
+	}
+	if err := store.PlanRenewalAllowed(ctx, "acct_ban", "unlimited", "sub_1"); err != nil {
+		t.Fatalf("orphan lock created: %v", err)
+	}
+}
+
 // The checks run on every plan purchase and plan summary, and the reminder every
 // few hours: none may read a whole table.
 func TestPlanRefusalQueryPlans(t *testing.T) {
@@ -464,6 +547,7 @@ func TestPlanRefusalQueryPlans(t *testing.T) {
 		"ban":        {subscriptionBanSQL, []any{"a"}, []string{"USING COVERING INDEX idx_subscription_bans_active (account_id=?)"}},
 		"purchase":   {planPurchaseLockSQL, []any{"a", "pass"}, []string{"USING COVERING INDEX idx_plan_renewal_locks_operator (account_id=? AND plan=?)"}},
 		"renewal":    {planRenewalLockSQL, []any{"a", "pass", "s"}, []string{"USING INDEX idx_plan_renewal_locks_account (account_id=? AND plan=?)"}},
+		"ended now":  {planEndedAtOnceSQL, []any{"a", "pass"}, []string{"USING COVERING INDEX idx_plan_renewal_locks_operator (account_id=? AND plan=? AND mode=?)"}},
 		"lift locks": {releaseBanLocksSQL, []any{"a", "x", "n"}, []string{"plan_renewal_locks USING INDEX idx_plan_renewal_locks_account (account_id=?)", "idx_subscription_bans_active (account_id=?)"}},
 		"lift ban":   {releaseBanSQL, []any{"a", "x", "n"}, []string{"idx_subscription_bans_active (account_id=?)"}},
 		"reminder":   {unlimitedEndingPeriodsSQL, []any{0, UnlimitedFundingBalance, 1, 2, 100}, []string{"k USING INDEX idx_plan_renewal_locks_account (account_id=? AND plan=?)", "b USING COVERING INDEX idx_subscription_bans_active (account_id=?)"}},
