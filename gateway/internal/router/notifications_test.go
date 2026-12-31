@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -452,5 +453,49 @@ func TestFetchPassNonstopNotices(t *testing.T) {
 	want := notifications.PassNonstopNotice{ID: 7, AccountID: "acct_1", Tier: "pass_plus", SlowedAtUTC: "2026-11-03T01:00:00Z", PaygFallback: true}
 	if err != nil || len(got) != 1 || got[0] != want || gotURL != "/internal/plans/pass-nonstop-notices?after_id=3&limit=100" {
 		t.Fatalf("notices=%+v url=%q err=%v", got, gotURL, err)
+	}
+}
+
+func TestFetchPassWaitlistNotices(t *testing.T) {
+	var gotURL string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotURL = r.URL.RequestURI()
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"object":"list","notices":[{"id":7,"account_id":"acct_1","kind":"friend","tier":"pass","position":54,"friends":1,"places_per_friend":10,"max_friends":5,"buy_until_utc":"2027-01-03T09:00:00Z","price_cents":499,"keeps_place":true,"email":"a@example.com","reminder":true,"referral_code":"abc","created_at_utc":"2027-01-02T09:00:00Z"}]}`), nil
+	})}
+	_, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client))
+	got, err := s.passWaitlistNoticesFetcher("sale")(context.Background(), 3, 100)
+	want := notifications.PassWaitlistNotice{ID: 7, AccountID: "acct_1", Kind: "friend", Tier: "pass", Position: 54, Friends: 1, PlacesPerFriend: 10, MaxFriends: 5, BuyUntilUTC: "2027-01-03T09:00:00Z", PriceCents: 499, KeepsPlace: true, Email: "a@example.com", Reminder: true, ReferralCode: "abc", CreatedAtUTC: "2027-01-02T09:00:00Z"}
+	if err != nil || len(got) != 1 || got[0] != want || gotURL != "/internal/plans/pass-waitlist-notices?after_id=3&kind=sale&limit=100" {
+		t.Fatalf("notices=%+v url=%q err=%v", got, gotURL, err)
+	}
+}
+
+func TestCheckPassWaitlistAllReadsEveryPage(t *testing.T) {
+	var asked []string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{}`
+		if r.URL.Path == passWaitlistNoticesPath {
+			asked = append(asked, r.URL.Query().Get("kind")+":"+r.URL.Query().Get("after_id"))
+			var list []string
+			if r.URL.Query().Get("after_id") != "100" {
+				for i := 1; i <= 100; i++ {
+					list = append(list, fmt.Sprintf(`{"id":%d,"account_id":"acct_%d","kind":"check"}`, i, i))
+				}
+			}
+			body = `{"notices":[` + strings.Join(list, ",") + `]}`
+		}
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, body), nil
+	})}
+	_, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client))
+	if n, err := s.checkPassWaitlistAll(context.Background(), 0); err != nil || n != 100 || strings.Join(asked, " ") != "check:0 check:100" && strings.Join(asked, " ") != "check: check:100" {
+		t.Fatalf("%d %v %v", n, asked, err)
+	}
+}
+
+func TestPassWaitlistCheckWait(t *testing.T) {
+	if passWaitlistCheckWait(5, nil) != passWaitlistCheckEvery || passWaitlistCheckWait(0, nil) != passWaitlistCheckRetry || passWaitlistCheckWait(5, context.Canceled) != passWaitlistCheckRetry {
+		t.Fatal("wrong wait between two rounds")
 	}
 }

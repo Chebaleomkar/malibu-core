@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -967,5 +968,86 @@ func TestPassPaceReleasedLeaseAcquiresGlobalSlots(t *testing.T) {
 	}
 	if got := rec.Header().Get("X-RateLimit-Limit-Requests"); got != "" {
 		t.Fatalf("paceReleasedLease->PassApplied emitted misleading X-RateLimit-Limit-Requests: %q", got)
+	}
+}
+
+func TestAddPassWaitlistFacts(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	oldGH := now.Add(-200 * 24 * time.Hour)
+	status := http.StatusOK
+	told := ""
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pass/waitlist") {
+			told = r.Method + " " + r.Header.Get(affiliateAccountHeader) + " " + r.Header.Get(passEligibleHeader)
+		}
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(passReputationResponse{MinGitHubAgeDays: 180, MinSettledPAYGCredits: 5_000_000, MinAccountAgeDays: 14})
+	}))
+	defer coord.Close()
+	server := func(ids map[string]storage.AccountIdentity) *Server {
+		cfg := config.Default()
+		cfg.Coordinator.BuyerURL, cfg.Coordinator.ServiceToken = coord.URL, "tok"
+		return &Server{cfg: cfg, client: coord.Client(), store: fakePassAccountStore{fakePassIdentityStore{identities: ids}, now}, now: func() time.Time { return now }}
+	}
+	facts := func(ids map[string]storage.AccountIdentity) map[string]string {
+		h := map[string]string{}
+		server(ids).addPassWaitlistFacts(context.Background(), h, "acct_1", "req")
+		return h
+	}
+	github := map[string]storage.AccountIdentity{"github": {Provider: "github", Email: "dev@example.com", ProviderCreatedAt: &oldGH, ProviderEmailVerified: true}}
+	if h := facts(github); h[passEligibleHeader] != "true" || h[passAccountCreatedHeader] != "2026-12-29T12:00:00Z" {
+		t.Fatalf("github: %v", h)
+	}
+	if h := facts(nil); h[passEligibleHeader] != "false" {
+		t.Fatalf("no github: %v", h)
+	}
+	// The email job uses the same facts before it asks someone to add GitHub.
+	if !server(github).checkPassWaitlist(context.Background(), "acct_1") || told != "GET acct_1 true" {
+		t.Fatalf("check: %q", told)
+	}
+	status, told = http.StatusInternalServerError, ""
+	if server(github).checkPassWaitlist(context.Background(), "acct_1") || told != "" {
+		t.Fatalf("an unknown answer was passed on: %q", told)
+	}
+	if h := facts(github); h[passAccountCreatedHeader] == "" || h[passEligibleHeader] != "" {
+		t.Fatalf("unknown must stay unknown: %v", h)
+	}
+}
+
+type fakePassAccountStore struct {
+	fakePassIdentityStore
+	created time.Time
+}
+
+func (f fakePassAccountStore) LookupAccount(_ context.Context, id string) (storage.Account, error) {
+	return storage.Account{AccountID: id, CreatedAt: f.created}, nil
+}
+
+func TestGatewayProxiesPassWaitlist(t *testing.T) {
+	var calls []string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/pass/waitlist") {
+			calls = append(calls, r.Method+" "+r.Header.Get(affiliateAccountHeader)+" "+r.Header.Get(passEligibleHeader))
+			if _, err := time.Parse(time.RFC3339, r.Header.Get(passAccountCreatedHeader)); err != nil {
+				t.Errorf("account created: %v", err)
+			}
+		}
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, nil)
+	key := createAccountAndKey(t, store, cfg, "acct_wait")
+	for method, want := range map[string]int{http.MethodGet: http.StatusOK, http.MethodPost: http.StatusOK, http.MethodPut: http.StatusMethodNotAllowed} {
+		req := httptest.NewRequest(method, "/v1/plans/pass/waitlist", strings.NewReader(`{"tier":"pass"}`))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set(passEligibleHeader, "true") // a buyer cannot say this
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s: %d %s", method, rec.Code, rec.Body.String())
+		}
+	}
+	slices.Sort(calls)
+	if fmt.Sprint(calls) != "[GET acct_wait false POST acct_wait false]" {
+		t.Fatalf("relayed %v", calls)
 	}
 }
