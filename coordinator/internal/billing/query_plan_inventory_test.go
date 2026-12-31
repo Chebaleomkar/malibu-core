@@ -273,6 +273,17 @@ DELETE FROM prepaid_key_spend_alerts
 			sql: `DELETE FROM allowance_process_leases WHERE heartbeat_at_utc < ? AND process_epoch <> ?`},
 		{name: "unlimited trial pace clear", class: "hot", src: "unlimited_plan.go",
 			sql: `DELETE FROM unlimited_pace WHERE account_id = ? AND updated_ms < ?`},
+		// --- periodic: Pass nonstop rule (pass_nonstop.go) ---
+		{name: "pass nonstop subscriptions", src: "code", class: "periodic", sql: passNonstopSubsSQL, want: []string{"INTEGER PRIMARY KEY (rowid>?)"}},
+		{name: "pass nonstop served hours", src: "code", class: "periodic", sql: passNonstopServedSQL, want: []string{"(account_id=? AND hour_bucket_ms>? AND hour_bucket_ms<?)"}},
+		{name: "pass nonstop refused hours", src: "code", class: "periodic", sql: passNonstopRefusedSQL, want: []string{"(account_id=? AND hour_bucket_ms>? AND hour_bucket_ms<?)"}},
+		{name: "pass nonstop day seen", src: "code", class: "periodic", sql: passNonstopSeenSQL, want: []string{"(account_id=? AND day_start_ms=?)"}},
+		{name: "pass nonstop repeat", src: "code", class: "periodic", sql: passNonstopRecentSQL, want: []string{"idx_pass_pace_events_account"}},
+		{name: "pass nonstop exemption", src: "code", class: "periodic", sql: passNonstopExemptSQL, want: []string{"idx_pass_nonstop_exemptions_account"}},
+		{name: "pass pace owner", src: "code", class: "periodic", sql: passPaceOwnerSQL, want: []string{"idx_pass_pace_events_account"}},
+		{name: "pass nonstop notices", src: "code", class: "periodic", sql: passNonstopNoticesSQL, want: []string{"idx_pass_pace_events_nonstop"}},
+		{name: "pass nonstop day prune", src: "code", class: "periodic", sql: passNonstopPruneSQL, want: []string{"idx_pass_nonstop_days_day"}},
+		{name: "pass paced refusal prune", src: "code", class: "periodic", sql: passPacedPruneSQL, want: []string{"idx_pass_paced_hourly_hour"}},
 		// --- periodic: pool-proven rollup and pool sweeps ---
 		{name: "pool proven capture", src: "code", class: "periodic", sql: poolProvenCaptureSQL(), want: []string{"INTEGER PRIMARY KEY"}},
 		{name: "pool proven evaluate", src: "code", class: "periodic", sql: poolProvenEvaluateSQL()},
