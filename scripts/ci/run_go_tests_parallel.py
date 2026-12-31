@@ -6,8 +6,8 @@
 
 For packages whose tests run one after another in one process. The binary is
 compiled once; the names it lists are split into chunks. Nothing is retried or
-left out: GO_TEST_PROCESS numbers the processes, and the run fails unless each listed test reported exactly one result and
-every process passed.
+left out: the run fails unless each listed test reported exactly one result and
+every process passed. Each process gets its number in GO_TEST_PROCESS.
 """
 
 from __future__ import annotations

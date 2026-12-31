@@ -208,7 +208,7 @@ func allocatePort(t *testing.T) int {
 	t.Helper()
 	window := os.Getpid() % 50
 	if n, err := strconv.Atoi(os.Getenv("GO_TEST_PROCESS")); err == nil {
-		window = n * 17 % 50 // processes of one run start far apart
+		window = n * 10 % 50 // 2000 ports each for up to 5 processes, then repeats
 	}
 	nextAllocatedPort.CompareAndSwap(0, int64(allocatedPortBase+window*200))
 	for i := 0; i < allocatedPortSpan; i++ {
