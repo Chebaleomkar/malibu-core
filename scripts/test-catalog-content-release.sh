@@ -76,6 +76,26 @@ grep -qF 'install -m 0640 "$root/.row-continuity-target" "$scratch/check/.row-co
   fail "dry-load must carry the live .row-continuity-target into the validation root"
 note() { printf '[test-catalog-content-release] %s\n' "$*"; }
 
+# Sections. Each case section starts from setup_env and runs alone, so CI gives
+# every one its own runner: CCR_SECTION=<index>/<total>, from 0. Unset runs them all.
+# The total must match, and every process meets every section call, so neither the
+# CI matrix nor SECTIONS can fall behind the sections below.
+SECTIONS=6
+CCR_SECTION="${CCR_SECTION:-}"
+if [ -n "$CCR_SECTION" ]; then
+  [[ "$CCR_SECTION" =~ ^[0-9]+/$SECTIONS$ ]] && [ "${CCR_SECTION%/*}" -lt "$SECTIONS" ] ||
+    fail "CCR_SECTION=$CCR_SECTION is not one of 0/$SECTIONS..$((SECTIONS - 1))/$SECTIONS"
+fi
+section() {
+  [ "$1" -lt "$SECTIONS" ] || fail "section $1 needs SECTIONS and the CI matrix raised"
+  [ -z "$CCR_SECTION" ] || [ "${CCR_SECTION%/*}" -eq "$1" ]
+}
+
+# The recovery test runs before the stubs below go on PATH: it needs the real flock.
+if section 5; then
+  bash "$root/coordinator/dist/test/coordinator_pricing_recover.test.sh"
+fi
+
 export CCR_UID; CCR_UID="$(id -u)"
 free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
 export BUYER_PORT PROVIDER_PORT CANARY_PORT
@@ -1164,17 +1184,6 @@ window_is() { # <label> <expected, space-separated>
 }
 NEW_DIR_GLOB="test-new-v1-"
 
-# Sections. Each starts from setup_env and runs alone, so CI gives every one its
-# own runner: CCR_SECTION=<index>/<total>, from 0. Unset runs them all in order.
-# The total must match, so a section cannot be left out of the CI matrix.
-SECTIONS=6
-CCR_SECTION="${CCR_SECTION:-}"
-if [ -n "$CCR_SECTION" ]; then
-  [[ "$CCR_SECTION" =~ ^[0-9]+/$SECTIONS$ ]] && [ "${CCR_SECTION%/*}" -lt "$SECTIONS" ] ||
-    fail "CCR_SECTION=$CCR_SECTION is not one of 0/$SECTIONS..$((SECTIONS - 1))/$SECTIONS"
-fi
-section() { [ -z "$CCR_SECTION" ] || [ "${CCR_SECTION%/*}" -eq "$1" ]; }
-
 if section 0; then
 # ---------------------------------------------------------------------------
 # Preflight.
@@ -2179,10 +2188,6 @@ prior_pair "recover against a booting coordinator"
 git -C "$R" update-ref refs/remotes/origin/main "$COMMIT"
 note "ok: E2 V8 --recover-pricing-txn waits for a booting coordinator instead of killing it"
 
-fi
-
-if section 5; then
-  bash "$root/coordinator/dist/test/coordinator_pricing_recover.test.sh"
 fi
 
 if [ -n "$CCR_SECTION" ]; then
