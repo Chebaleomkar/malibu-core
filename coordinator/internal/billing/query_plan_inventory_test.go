@@ -30,6 +30,7 @@ var planBoundedIndexes = map[string]string{
 	"idx_routed_holds_active_created": "WHERE status = 'active': open routed holds only",
 	"idx_plan_renewal_locks_active":   "WHERE released_at_utc = '': active plan locks only",
 	"idx_subscription_bans_active":    "WHERE released_at_utc = '': active bans only",
+	"idx_acl_owed":                    "WHERE owed_credits > 0: commission debts not collected yet",
 	"idx_saoj_pending":                "WHERE materialized_at_utc IS NULL AND poisoned_at_utc IS NULL: the unmaterialized backlog",
 	"idx_saoj_poisoned_all":           "WHERE poisoned_at_utc IS NOT NULL: poisoned journal rows only",
 	"idx_saoj_poisoned_open":          "WHERE poisoned and not acknowledged",
@@ -468,6 +469,103 @@ DELETE FROM prepaid_key_spend_alerts
 			// WHERE counted = 1, whose first build on a large table would hold the
 			// writer at startup, so it ships separately with a paced build.
 			allowScan: []string{"pool_proven_rollup_attempts"}},
+		// --- affiliate settlement (affiliate_queue.go, every few seconds) ---
+		{name: "affiliate reversal batch", src: "code", class: "periodic", sql: affiliateReversalBatchSQL, want: []string{"idx_prepaid_stripe_events_pi"}},
+		{name: "affiliate reversal of one referrer", src: "code", class: "periodic", sql: affiliateReversalReferrerSQL, want: []string{"idx_acl_referrer_status"}},
+		{name: "affiliate accrual of one fee", src: "code", class: "periodic", sql: unlimitedAccrualSQL, want: []string{"idx_prepaid_stripe_events_pi"}},
+		// p is the bounded batch of new fees, read by primary key.
+		{name: "affiliate new plan fees", src: "code", class: "periodic", sql: affiliateEnqueueCommissionsSQL, allowScan: []string{"p"}},
+		{name: "affiliate queue due", src: "code", class: "periodic", sql: affiliateDueSQL, want: []string{"idx_affiliate_queue_due"}},
+		{name: "affiliate queue finish", class: "periodic", src: "affiliate_queue.go", sql: `DELETE FROM affiliate_queue WHERE id = ?`},
+		{name: "affiliate mature", src: "code", class: "periodic", sql: affiliateMatureSQL, want: []string{"idx_acl_pending_mature"}},
+		{name: "affiliate debts", src: "code", class: "periodic", sql: affiliateDebtSQL, want: []string{"idx_acl_owed", "idx_acl_referrer_status", "idx_al_referrer_status"}},
+		{name: "affiliate newest balance fee", src: "code", class: "periodic", sql: affiliateNewestFeeSQL, want: []string{"(account_id=?)"}},
+		{name: "affiliate card usage row of the day", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+UPDATE affiliate_commission_ledger
+   SET spend_credits = spend_credits + ?1, commission_credits = commission_credits + ?2, mature_at_utc = ?3
+ WHERE id = (SELECT MAX(id) FROM affiliate_commission_ledger WHERE kind = 'card_usage' AND referred_account_id = ?4)
+   AND status = 'pending' AND reversed_at_utc = '' AND rate_bps = ?5 AND substr(accrued_at_utc, 1, 10) = ?6`, want: []string{"idx_acl_card_usage"}},
+		{name: "affiliate usage term", class: "hot", src: "affiliate_commissions.go",
+			sql: `SELECT started_at_utc FROM affiliate_payg_terms WHERE referred_account_id = ?`, want: []string{"(referred_account_id=?)"}},
+		{name: "affiliate returned payment", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+SELECT COALESCE((SELECT c.price_credits FROM plan_fee_charges c WHERE c.account_id = ?1 AND c.idempotency_key = ?2 AND c.idempotency_key <> ''), 0),
+       COALESCE((SELECT r.restore_credits FROM plan_fee_charges c JOIN plan_fee_revocations r ON r.charge_id = c.id
+                  WHERE c.account_id = ?1 AND c.idempotency_key = ?2 AND c.idempotency_key <> ''), 0),
+       COALESCE((SELECT returned_credits FROM affiliate_payment_returns WHERE payment_intent_id = ?3), 0)`, want: []string{"idx_plan_fee_charges_idem", "(payment_intent_id=?)"}},
+		{name: "affiliate newest card usage", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+SELECT id, accrued_at_utc FROM affiliate_commission_ledger
+ WHERE kind = 'card_usage' AND referred_account_id = ? AND reversed_at_utc = '' AND spend_credits > 0
+ ORDER BY id DESC LIMIT 1`, want: []string{"idx_acl_card_usage"}},
+		{name: "affiliate row to reverse", class: "periodic", src: "affiliate_commissions.go",
+			sql: `
+SELECT spend_credits, commission_credits, settled_credits, reversed_credits, owed_credits, status
+  FROM affiliate_commission_ledger WHERE id = ?`, want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "affiliate available commission", class: "periodic", src: "affiliate_commissions.go",
+			sql: `
+SELECT COALESCE((SELECT SUM(commission_credits - settled_credits) FROM affiliate_ledger WHERE referrer_account_id = ?1 AND status = 'available'), 0)
+     + COALESCE((SELECT SUM(commission_credits - settled_credits) FROM affiliate_commission_ledger WHERE referrer_account_id = ?1 AND status = 'available'), 0)`, want: []string{"idx_al_referrer_status", "idx_acl_referrer_status"}},
+		{name: "affiliate collected debt", class: "periodic", src: "affiliate_commissions.go",
+			sql: `UPDATE affiliate_commission_ledger SET owed_credits = owed_credits - ? WHERE id = ?`, want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "affiliate blocked row", class: "periodic", src: "affiliate_commissions.go",
+			sql: `
+UPDATE affiliate_commission_ledger
+   SET status = CASE WHEN settled_credits > 0 THEN 'converted' ELSE 'void' END,
+       commission_credits = CASE WHEN settled_credits > 0 THEN settled_credits ELSE commission_credits END,
+       reversed_at_utc = CASE WHEN settled_credits > 0 THEN '' ELSE ? END, settlement_ref = 'blocked_attribution'
+ WHERE id = ?`, want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "affiliate cursor", class: "periodic", src: "affiliate_queue.go",
+			sql: `SELECT value FROM affiliate_cursors WHERE name = ?`, want: []string{"(name=?)"}},
+		// The derived table is the bounded batch of new fees.
+		{name: "affiliate last plan fee", class: "periodic", src: "affiliate_queue.go",
+			sql: `
+SELECT COALESCE(MAX(id), ?1) FROM (SELECT id FROM plan_fee_charges WHERE id > ?1 ORDER BY id LIMIT ?2)`, want: []string{"INTEGER PRIMARY KEY (rowid>?)"}, allowScan: []string{"(subquery-2)", "(subquery-1)"}},
+		{name: "affiliate first payment", class: "periodic", src: "affiliate_commissions.go",
+			srcText: "`\nSELECT COALESCE(MIN(p.period_start_ms), 0) FROM plan_fee_charges p\n WHERE p.account_id = ? AND p.funding <> 'operator_grant'\n   AND NOT EXISTS (SELECT 1 FROM unlimited_subscription_invoices i WHERE `+unlimitedTrialInvoiceMatchSQL+`)`", want: []string{"idx_plan_fee_charges_account_end"}},
+		{name: "affiliate available rows", class: "periodic", src: "affiliate.go",
+			sql: `
+SELECT 'affiliate_ledger' AS src, id, commission_credits, settled_credits, referred_account_id
+  FROM affiliate_ledger
+ WHERE referrer_account_id = ?1
+   AND status = 'available'
+   AND settled_credits < commission_credits
+UNION ALL
+SELECT 'affiliate_commission_ledger', id, commission_credits, settled_credits, referred_account_id
+  FROM affiliate_commission_ledger
+ WHERE referrer_account_id = ?1
+   AND status = 'available'
+   AND settled_credits < commission_credits
+ ORDER BY 1, 2`, want: []string{"idx_al_referrer_status", "idx_acl_referrer_status"}},
+		{name: "affiliate owed by one referrer", class: "hot", src: "affiliate.go",
+			sql: `SELECT COALESCE(SUM(owed_credits), 0) FROM affiliate_commission_ledger WHERE referrer_account_id = ? AND owed_credits > 0`, want: []string{"idx_acl_owed"}},
+		{name: "affiliate returned spend", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+UPDATE affiliate_commission_ledger
+   SET spend_credits = ?, commission_credits = ?, reversed_credits = ?, owed_credits = ?, status = ?,
+       reversed_at_utc = ?, settlement_ref = CASE WHEN ? <> '' THEN ? ELSE settlement_ref END
+ WHERE id = ?`, want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "affiliate partner check", class: "hot", src: "affiliate_commissions.go",
+			sql: `SELECT EXISTS(SELECT 1 FROM partners WHERE account_id = ?)`, want: []string{"(account_id=?)"}},
+		{name: "affiliate referral check", class: "hot", src: "affiliate_commissions.go",
+			sql: `SELECT EXISTS(SELECT 1 FROM affiliate_attributions WHERE referred_account_id = ?)`, want: []string{"(referred_account_id=?)"}},
+		{name: "affiliate dashboard totals", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN commission_credits ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status = 'available' THEN commission_credits - settled_credits ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status <> 'void' AND kind <> 'payout_return' THEN commission_credits - reversed_credits ELSE 0 END), 0)
+  FROM affiliate_commission_ledger WHERE referrer_account_id = ?`, want: []string{"idx_acl_referrer_status"}},
+		{name: "affiliate dashboard entries", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+SELECT id, kind, referred_account_id, spend_credits, rate_bps, commission_credits, settled_credits, reversed_credits, status, accrued_at_utc, mature_at_utc
+  FROM affiliate_commission_ledger WHERE referrer_account_id = ? AND kind <> 'payout_return' ORDER BY id DESC LIMIT ?`, want: []string{"(referrer_account_id=?"}},
+		{name: "affiliate card funds", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+SELECT COALESCE((SELECT SUM(credited_credits - clawback_offset_credits - refunded_credits) FROM prepaid_stripe_payments WHERE account_id = ?1), 0)
+     - COALESCE((SELECT SUM(clawed_back_credits + shortfall_credits) FROM prepaid_stripe_disputes WHERE account_id = ?1 AND status IN ('open', 'lost')), 0)
+     - COALESCE((SELECT SUM(spend_credits) FROM affiliate_commission_ledger WHERE kind = 'card_usage' AND referred_account_id = ?1), 0)`,
+			want: []string{"idx_acl_card_usage"}},
 		{name: "relay-blind unrecorded sweep", src: "code", class: "periodic", sql: unrecordedRelayBlindSweepSQL},
 	}
 }
@@ -542,6 +640,7 @@ var planLowCardinalityColumns = map[string]bool{
 var planSrcValues = map[string]string{
 	"accountFrozenSQL":                accountFrozenSQL,
 	"prepaidRequestRowsSQL":           prepaidRequestRowsSQL,
+	"unlimitedTrialInvoiceMatchSQL":   unlimitedTrialInvoiceMatchSQL,
 	`sqliteTimeBefore("ts_utc")`:      sqliteTimeBefore("ts_utc"),
 	"prkRetentionEligibleSQL":         prkRetentionEligibleSQL,
 	"routedHoldRetentionEligibleSQL":  routedHoldRetentionEligibleSQL,

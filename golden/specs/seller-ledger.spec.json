@@ -134,6 +134,7 @@
       "trusted"
     ]
   },
+  "limited_term_affiliate_note": "Limited-term affiliate program (SPEC-053 v0.3.7): crypto_headroom.go also returns the crypto part of a charge, and routed_billing.go passes the card part to affiliate accrual. A charge with a supplier offer still accrues no affiliate commission, by crypto or card. Seller earnings, maturity, holds and payout transitions are unchanged.",
   "initial": {
     "wallet_bound": false,
     "earned_units": 0,
