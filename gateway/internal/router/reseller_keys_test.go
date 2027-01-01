@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,8 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage"
+	"github.com/augstar/macprovider-gateway/internal/storage/handoff"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
 func TestResellerChildAndProvisioningRouteAllowlists(t *testing.T) {
@@ -395,4 +398,135 @@ func TestResellerProvisioningLifecycleAndBalanceAlertsFix(t *testing.T) {
 	if okOwner := do(http.MethodGet, "/v1/keys", ownerKey, "", ``); okOwner.Code != http.StatusOK {
 		t.Fatalf("owner key must remain active after kill switch: got %d", okOwner.Code)
 	}
+}
+
+type stubMetaErrStore struct {
+	*sqlite.Store
+	err error
+}
+
+func (s stubMetaErrStore) GetAPIKeyResellerMeta(context.Context, string) (storage.ResellerKeyMeta, error) {
+	return storage.ResellerKeyMeta{}, s.err
+}
+
+type stubNoMetaStore struct {
+	ReadStore
+}
+
+func TestResellerMetaLookupFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	var s *Server
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = "http://coordinator.test"
+		c.Retry503.Enabled = false
+	}, func(srv *Server) { s = srv })
+	acctID := "acct_reseller_fail_closed"
+	if err := store.CreateAccount(ctx, storage.Account{
+		AccountID: acctID, Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "default", CreatedAt: fixedNow(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Issue a reseller_child key whose token lacks the mp_subkey1 prefix to
+	// verify defense-in-depth enforcement comes from GetAPIKeyResellerMeta.
+	km := auth.NewKeyManager(cfg.Auth.KeyPrefix, cfg.Auth.KeyHash, cfg.Auth.KeyHashSecret)
+	childTok, childRec, err := km.Generate(acctID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childRec.KeyKind = storage.KeyKindResellerChild
+	if err := store.CreateResellerKeyAtomic(ctx, storage.ResellerKeyCreateParams{
+		Key: childRec, AllowedModels: []string{}, DefaultTrustTier: "standard", Actor: "operator", RequestID: "r-fc-1",
+		MaxActiveChildKeys: 10, MintLimitPerMinute: 10, MintLimitPerDay: 100,
+	}, fixedNow()); err != nil {
+		t.Fatal(err)
+	}
+	// Provisioning key without mp_prov1 prefix and restricted IP allowlist.
+	provTok, provRec, err := km.Generate(acctID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provRec.KeyKind = storage.KeyKindResellerProvisioning
+	provRec.IPAllowlist = []string{"203.0.113.5/32"}
+	if err := store.CreateResellerKeyAtomic(ctx, storage.ResellerKeyCreateParams{
+		Key: provRec, DefaultTrustTier: "standard", Actor: "operator", RequestID: "r-fc-2",
+	}, fixedNow()); err != nil {
+		t.Fatal(err)
+	}
+
+	do := func(method, path, tok string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Non-prefixed reseller child key is still blocked on /v1/balance.
+	if rec := do(http.MethodGet, "/v1/balance", childTok); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), errCodeChildKeyForbidden) {
+		t.Fatalf("non-prefixed child on /v1/balance: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	// Non-prefixed provisioning key is still blocked on route and IP allowlist.
+	if rec := do(http.MethodGet, "/v1/models", provTok); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), errCodeProvisioningKeyForbidden) {
+		t.Fatalf("non-prefixed prov on /v1/models: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodGet, "/v1/keys", provTok); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), errCodeProvisioningIPForbidden) {
+		t.Fatalf("non-prefixed prov wrong IP on /v1/keys: got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Verify real OpenReadOnly readStore() enforces non-prefixed reseller keys on the WAL reader pool.
+	roStore, err := sqlite.OpenReadOnly(ctx, s.cfg.Storage.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = roStore.Close() })
+	orig := s.readOnlyStore
+	s.readOnlyStore = roStore
+	if rec := do(http.MethodGet, "/v1/balance", childTok); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), errCodeChildKeyForbidden) {
+		t.Fatalf("read-only non-prefixed child on /v1/balance: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodGet, "/v1/keys", provTok); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), errCodeProvisioningIPForbidden) {
+		t.Fatalf("read-only non-prefixed prov wrong IP on /v1/keys: got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Missing metadata interface must fail closed (never downgrade to standard).
+	s.readOnlyStore = stubNoMetaStore{ReadStore: store}
+	if rec := do(http.MethodGet, "/v1/models", childTok); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "api_key_lookup_unavailable") {
+		t.Fatalf("missing meta store: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	// ErrNotFound from metadata lookup must fail closed.
+	s.readOnlyStore = stubMetaErrStore{Store: store, err: storage.ErrNotFound}
+	if rec := do(http.MethodGet, "/v1/models", childTok); rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "api_key_lookup_failed") {
+		t.Fatalf("ErrNotFound meta store: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	// Generic DB error from metadata lookup must fail closed.
+	s.readOnlyStore = stubMetaErrStore{Store: store, err: errors.New("boom")}
+	if rec := do(http.MethodGet, "/v1/models", childTok); rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "api_key_lookup_failed") {
+		t.Fatalf("DB error meta store: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	// syncKeyAllowedModels must fail closed on metadata lookup error when context lacks child flag.
+	if err := s.syncKeyAllowedModels(ctx, &storage.KeyValidation{KeyID: childRec.KeyID, AccountID: acctID}, "req-sync-fc"); err == nil {
+		t.Fatal("expected syncKeyAllowedModels to fail closed when meta lookup errors")
+	}
+	// Handed-over *handoff.Store must fail closed via its own stateRemote guard
+	// even when s.replicationFence.hooks.Answers is nil.
+	ho := handoff.New(store, nil, time.Second, time.Second)
+	s.readOnlyStore = ho.Store(roStore)
+	if meta, err := s.lookupResellerKeyMeta(ctx, childRec.KeyID); err != nil || meta.KeyKind != storage.KeyKindResellerChild {
+		t.Fatalf("local handoff.Store meta: meta=%+v err=%v", meta, err)
+	}
+	ho.HandOver()
+	if _, err := s.lookupResellerKeyMeta(ctx, childRec.KeyID); !errors.Is(err, handoff.ErrHandedOver) {
+		t.Fatalf("handed-over handoff.Store lookupResellerKeyMeta: got %v want ErrHandedOver", err)
+	}
+	if err := s.syncKeyAllowedModels(ctx, &storage.KeyValidation{KeyID: childRec.KeyID, AccountID: acctID}, "req-sync-ho"); !errors.Is(err, handoff.ErrHandedOver) {
+		t.Fatalf("handed-over handoff.Store syncKeyAllowedModels: got %v want ErrHandedOver", err)
+	}
+	s.readOnlyStore = orig
+	// Handed-over gateway must fail closed with 503 before validating via remote RPC.
+	origAnswers := s.replicationFence.hooks.Answers
+	s.replicationFence.hooks.Answers = stubHandedOverAnswers{handedOver: true}
+	if rec := do(http.MethodGet, "/v1/models", childTok); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "api_key_lookup_unavailable") {
+		t.Fatalf("handed-over gateway: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	s.replicationFence.hooks.Answers = origAnswers
 }
