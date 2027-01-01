@@ -61,6 +61,8 @@ test-relayblind:
 test-ss58:
 	cd ss58 && go test -race -count=1 ./...
 
+# The root package (.) is macprovider-integration itself: the first line runs the
+# packages below it, the second line runs all tests of the root package.
 test-integration:
 	cd test/integration && all=$$(go list ./...) && rest=$$(echo "$$all" | grep -v '/macprovider-integration$$') && go test -race -count=1 -timeout 10m $$rest
 	python3 scripts/ci/run_go_tests_parallel.py --dir test/integration --jobs 3 --chunk 27 --race --timeout 10m .
