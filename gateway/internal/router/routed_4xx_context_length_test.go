@@ -740,6 +740,7 @@ func TestHedgedStream422And400ContextLengthPrefersContextLength(t *testing.T) {
 
 	sSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		signalArrival()
+		time.Sleep(20 * time.Millisecond) // the 422 reaches the gateway first
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = io.WriteString(w, `{"error":{"message":"This model's maximum context length is 262144 tokens. Too long.","code":"context_length_exceeded"}}`)
@@ -796,6 +797,91 @@ func TestHedgedStream422And400ContextLengthPrefersContextLength(t *testing.T) {
 
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "context_length_exceeded") {
 		t.Fatalf("got status=%d body=%s, want 400 context_length_exceeded", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHedgedStream422DoesNotWaitForHungSibling(t *testing.T) {
+	bothArrived := make(chan struct{})
+	var arrivals atomic.Int32
+	signalArrival := func() {
+		if arrivals.Add(1) == 2 {
+			close(bothArrived)
+		}
+		select {
+		case <-bothArrived:
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	pSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		signalArrival()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = io.WriteString(w, `{"error":{"message":"unprocessable"}}`)
+	}))
+	defer pSrv.Close()
+
+	sSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		signalArrival()
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	defer sSrv.Close()
+
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 1000,
+			})
+		case routedBillingClosePath:
+			writeJSON(w, http.StatusOK, map[string]any{"settled": true, "charged_credits": 0})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer coordSrv.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Coordinator.ServiceToken = "svc-tok"
+		c.Settlement.JournalRecoveryGraceSeconds = 10
+		c.Quotas.AccountConcurrency = 8
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, TimeoutSeconds: 10, HedgedRacingDelayMs: 5,
+			MaxConcurrency: 16, PerModelConcurrency: 8,
+			CacheKeySecret: "hedged-422-hung-secret",
+			Models: []config.RouterBackendModelConfig{
+				{
+					ID: paygTestModel, UpstreamID: paygTestModel, ContextWindow: 262144, MaxOutputTokens: 4096,
+					Upstreams: []config.RouterBackendUpstreamConfig{
+						{BaseURL: pSrv.URL, APIKey: "sk-p", UpstreamID: paygTestModel},
+						{BaseURL: sSrv.URL, APIKey: "sk-s", UpstreamID: paygTestModel},
+					},
+				},
+			},
+		}
+	}, func(*Server) {})
+	key := createAccountAndKey(t, store, cfg, "acct_hedged_422_hung")
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+paygTestModel+`","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("got status=%d body=%s, want 422", rec.Code, rec.Body.String())
+	}
+	if waited := time.Since(start); waited > 5*time.Second {
+		t.Fatalf("waited %v for the hung sibling, up to the request timeout", waited)
 	}
 }
 
