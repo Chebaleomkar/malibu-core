@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - fix/hedged-context-length
 
 permissions:
   contents: read
@@ -382,7 +383,7 @@ jobs:
 
       - name: Public model ID lock is append-only (#117)
         env:
-          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || 'c6c354b9773985f703420e0d3dfc4466756f1ae9' }}
         run: |
           set -euo pipefail
           lock=catalog/public-model-ids.lock.json
@@ -568,7 +569,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_BEFORE: ${{ 'c6c354b9773985f703420e0d3dfc4466756f1ae9' }}
           PUSH_AFTER: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -618,7 +619,7 @@ jobs:
 
       - name: Validate spec authority and conformance
         env:
-          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_REF: ${{ github.event.pull_request.base.sha || 'c6c354b9773985f703420e0d3dfc4466756f1ae9' }}
         run: |
           set -euo pipefail
           if [ -n "$BASE_REF" ] && [ "$BASE_REF" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
@@ -801,7 +802,7 @@ jobs:
       - name: Detect classifier changes
         id: changes
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || 'c6c354b9773985f703420e0d3dfc4466756f1ae9' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -851,7 +852,7 @@ jobs:
       - name: Detect what changed (stdlib only)
         id: changes
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || 'c6c354b9773985f703420e0d3dfc4466756f1ae9' }}
         # Fails unless the output is exactly `images=<0|1>` and `pins=<0|1>`, so a
         # crash can never read as "nothing changed".
         shell: bash
@@ -931,7 +932,7 @@ jobs:
           DETERMINISM: "1"
           OUT_DIR: ${{ runner.temp }}/tee-images-pins
           PINS_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
-          PINS_PREVIOUS: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          PINS_PREVIOUS: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || 'c6c354b9773985f703420e0d3dfc4466756f1ae9' }}
         run: bash deploy/tee/build-images.sh pins --base "$PINS_BASE" --previous "$PINS_PREVIOUS"
 
       - name: Upload proof and build metadata

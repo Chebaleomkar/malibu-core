@@ -1,0 +1,20 @@
+name: hedge-stress
+on:
+  push:
+    branches: [fix/hedged-context-length]
+permissions:
+  contents: read
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with: {go-version-file: gateway/go.mod, cache-dependency-path: gateway/go.sum}
+      - run: |
+          cd gateway && go test -c -o /tmp/r.test ./internal/router && cd internal/router
+          /tmp/r.test -test.v -test.run '^TestHedgedStream422' -test.count=200 > /tmp/o 2>&1 || true
+          echo "RESULT pass=$(grep -c '^--- PASS' /tmp/o) fail=$(grep -c '^--- FAIL' /tmp/o)"
+          ! grep -q '^--- FAIL' /tmp/o
