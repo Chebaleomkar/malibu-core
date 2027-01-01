@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import ast
 import copy
+import functools
 import json
 import sys
 from collections import deque
@@ -40,10 +41,15 @@ class SafeExprError(ValueError):
     pass
 
 
+@functools.lru_cache(maxsize=None)
+def _parse_expr(expr: str) -> ast.AST:
+    """Parse each expression once; the search evaluates it in every state."""
+    return ast.parse(expr, mode="eval").body
+
+
 def eval_expr(expr: str, env: dict[str, Any]) -> Any:
     """Safely evaluate a declarative spec expression over state variables."""
-    tree = ast.parse(expr, mode="eval")
-    return _eval_node(tree.body, env)
+    return _eval_node(_parse_expr(expr), env)
 
 
 def _eval_node(node: ast.AST, env: dict[str, Any]) -> Any:
