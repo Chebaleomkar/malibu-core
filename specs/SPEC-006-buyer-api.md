@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.224 (2027-01-01, Pass waitlist leaderboard)
+**Version:** 0.9.225 (2027-01-01, Non-renewal email wording)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.225 (2027-01-01):** `plan_non_renewal` now names `source` from `GET /internal/plans/non-renewal-notices` and sends when a plan ends early under a `period_end` operator lock because its last payment failed (SPEC-005 v0.6.121 §2.1j item 7). No route or cache change.
 
 **Change log v0.9.224 (2027-01-01):** The Pass entry in `GET /v1/plans` and the answer of `GET /v1/plans/pass/waitlist` can carry `leaderboard` (SPEC-005 v0.6.120 §2.1n). The gateway passes both through; no route or cache change.
 

@@ -40,6 +40,7 @@ type renewalLockStore interface {
 	PlanEndedAtOnce(ctx context.Context, accountID, plan string) (bool, error)
 	UnlimitedRevocationEnabled() bool
 	UnfinishedPlanStopsAfter(ctx context.Context, after billing.UnfinishedPlanStop, limit int, now time.Time) ([]billing.UnfinishedPlanStop, error)
+	RecordFailedPlanPayment(ctx context.Context, subID string, periodStartMs int64, now time.Time) error
 	RevokeUnlimited(ctx context.Context, in billing.RevokeUnlimitedInput, now time.Time) (billing.RevokeUnlimitedResult, error)
 	GetUnlimitedCardSubscription(ctx context.Context, accountID string) (billing.UnlimitedCardSubscription, bool, error)
 	GetLivePassSubscription(ctx context.Context, accountID string) (billing.PassSubscriptionRow, bool, error)
@@ -238,7 +239,7 @@ func (s *Service) endUnlimitedCard(ctx context.Context, accountID string, stillS
 	if err != nil {
 		return fmt.Errorf("%w: retrieve subscription: %v", ErrStripeUpstream, err)
 	}
-	return s.cancelUnlimitedNow(ctx, us, st, accountID, renewalLockEventOp)
+	return s.cancelUnlimitedNow(ctx, us, st, accountID, renewalLockEventOp, false, stillStopped)
 }
 
 // stopPlan turns the plan's renewal off, or ends the plan. It can be repeated.
@@ -291,6 +292,7 @@ func (s *Service) stopPlan(ctx context.Context, ls renewalLockStore, accountID, 
 // is set or its current period is unpaid: Stripe would keep retrying that
 // payment.
 func (s *Service) stopPass(ctx context.Context, accountID, subID string, atOnce bool, stillStopped func(context.Context, string) (bool, error)) error {
+	modeNow := atOnce
 	ps, _, ok := s.passCard()
 	if !ok {
 		return ErrPassCardUnavailable
@@ -318,6 +320,17 @@ func (s *Service) stopPass(ctx context.Context, accountID, subID string, atOnce 
 		}
 		if !atOnce && stripeSubscriptionLive(st.Status) {
 			return s.syncPassSubscription(ctx, ps, st)
+		}
+	}
+	if stillStopped != nil {
+		ok, err := stillStopped(ctx, st.ID)
+		if err != nil || !ok {
+			return err
+		}
+	}
+	if !modeNow {
+		if err := s.recordFailedPlanPayment(ctx, st); err != nil {
+			return err
 		}
 	}
 	if st, err = s.endUnlimitedSubscriptionNow(ctx, st); err != nil {
@@ -359,6 +372,17 @@ func (s *Service) renewalUnpaid(ctx context.Context, st stripeSubscription) (boo
 		return true, nil
 	}
 	return s.unlimitedCurrentPeriodUnpaid(ctx, st)
+}
+
+// recordFailedPlanPayment keeps, before a stop ends st, that its last payment
+// failed: the customer's email says so. Afterwards Stripe only shows an ended
+// subscription.
+func (s *Service) recordFailedPlanPayment(ctx context.Context, st stripeSubscription) error {
+	ls, ok := s.store.(renewalLockStore)
+	if !ok || st.ID == "" || (st.Status != "past_due" && st.Status != "unpaid") {
+		return nil
+	}
+	return ls.RecordFailedPlanPayment(ctx, st.ID, stripeSecToMs(st.CurrentPeriodStart), s.now().UTC())
 }
 
 // startPlanStopRetry repeats, beside the tick, the stops that Stripe or the
@@ -518,6 +542,9 @@ func (s *Service) reapplyRenewalLock(ctx context.Context, locks renewalLockReade
 	}
 	if unpaid {
 		if ok, err := stillStopped(ctx, st.ID); err != nil || !ok {
+			return st, err
+		}
+		if err = s.recordFailedPlanPayment(ctx, st); err != nil {
 			return st, err
 		}
 		if st, err = s.endUnlimitedSubscriptionNow(ctx, st); err != nil {
