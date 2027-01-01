@@ -107,9 +107,10 @@ type RenewalLock struct {
 	ReleaseNote          string `json:"release_note,omitempty"`
 	// BanID is the subscription ban the lock came with, if any.
 	BanID int64 `json:"ban_id,omitempty"`
-	// MatchedBanID is the ban of another account that locked the plan on this one
-	// (plan_lock_matches.go).
-	MatchedBanID int64 `json:"matched_ban_id,omitempty"`
+	// MatchedBanID or MatchedLockID is what locked the plan on this account when
+	// that was a match with another account (plan_lock_matches.go).
+	MatchedBanID  int64 `json:"matched_ban_id,omitempty"`
+	MatchedLockID int64 `json:"matched_lock_id,omitempty"`
 }
 
 // RenewalLockPlanState is one plan of an account, for the operator.
@@ -138,7 +139,8 @@ type RenewalLockStatus struct {
 	SubscriptionsMatched bool                   `json:"subscriptions_matched"`
 	MatchingEnabled      bool                   `json:"subscription_matching_enabled"`
 	Matches              []SubscriptionBanMatch `json:"matches"`
-	// MatchedLocks are the locks of other accounts that a ban of this one caused.
+	// MatchedLocks are the locks of other accounts that a ban or lock of this one
+	// caused.
 	MatchedLocks []RenewalLock `json:"matched_locks"`
 }
 
@@ -175,10 +177,14 @@ func (s *Store) ensureRenewalLockTables(ctx context.Context) error {
 const (
 	planPurchaseLockSQL = `SELECT EXISTS(SELECT 1 FROM plan_renewal_locks WHERE account_id = ? AND plan = ? AND source = 'operator' AND released_at_utc = '' AND ` + lockCountsSQL + `)`
 	planEndedAtOnceSQL  = `SELECT EXISTS(SELECT 1 FROM plan_renewal_locks WHERE account_id = ? AND plan = ? AND mode = 'now' AND source = 'operator' AND released_at_utc = '')`
-	planStopRecordedSQL = `SELECT EXISTS(SELECT 1 FROM plan_renewal_locks WHERE account_id = ? AND plan = ? AND source = 'operator' AND (stripe_subscription_id = ? OR (matched_ban_id > 0 AND released_at_utc = '' AND ` + banMatchingOnSQL + `)))`
+	planStopRecordedSQL = `SELECT EXISTS(SELECT 1 FROM plan_renewal_locks WHERE account_id = ?1 AND plan = ?2 AND source = 'operator' AND (stripe_subscription_id = ?3 OR (matched_ban_id + matched_lock_id > 0 AND released_at_utc = '' AND ` + banMatchingOnSQL + `))) OR EXISTS(SELECT 1 FROM plan_stopped_subscriptions WHERE stripe_subscription_id = ?3 AND account_id = ?1 AND plan = ?2)`
 	planRenewalLockSQL  = `
 SELECT EXISTS(SELECT 1 FROM plan_renewal_locks
  WHERE account_id = ? AND plan = ? AND released_at_utc = '' AND ` + lockCountsSQL + `
+   AND (source = 'operator' OR (source = 'automatic' AND stripe_subscription_id = ?)))`
+	planRenewalLockDirectSQL = `
+SELECT EXISTS(SELECT 1 FROM plan_renewal_locks
+ WHERE account_id = ? AND plan = ? AND released_at_utc = '' AND matched_ban_id = 0 AND matched_lock_id = 0
    AND (source = 'operator' OR (source = 'automatic' AND stripe_subscription_id = ?)))`
 )
 
@@ -231,6 +237,17 @@ func planStoppedQ(ctx context.Context, q allowanceDB, accountID, plan, subID str
 // PlanStopped is planStoppedQ for callers outside a transaction.
 func (s *Store) PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error) {
 	return planStoppedQ(ctx, s.db, strings.TrimSpace(accountID), plan, strings.TrimSpace(subID))
+}
+
+// PlanStoppedDirect reports whether an own ban or a direct lock (not one
+// matched from another account) stops the plan.
+func (s *Store) PlanStoppedDirect(ctx context.Context, accountID, plan, subID string) (bool, error) {
+	accountID, subID = strings.TrimSpace(accountID), strings.TrimSpace(subID)
+	banned, err := subscriptionsBannedQ(ctx, s.db, accountID)
+	if err != nil || banned {
+		return banned, err
+	}
+	return hasRow(ctx, s.db, "renewal lock", planRenewalLockDirectSQL, accountID, plan, subID)
 }
 
 // PlanRenewalAllowed is planRenewalAllowedQ for callers outside a transaction.
@@ -311,7 +328,7 @@ func (s *Store) LockPlanRenewal(ctx context.Context, accountID, plan, source, mo
 	}
 	var also func(*sql.Conn) error
 	if source == RenewalLockSourceOperator {
-		also = func(conn *sql.Conn) error { return refreshPlanLockMatchesTx(ctx, conn, now) }
+		also = func(conn *sql.Conn) error { return refreshPlanLockMatchesForAccountTx(ctx, conn, accountID, now) }
 	}
 	return s.changeRenewalLock(ctx, also,
 		insertRenewalLockSQL, accountID, plan, source, mode, subID, note, now.UTC().Format(time.RFC3339Nano))
@@ -380,7 +397,7 @@ func (s *Store) LockPlanRenewalForBan(ctx context.Context, accountID, plan, mode
 		}
 		locked, changed = true, n > 0
 		if changed {
-			return refreshPlanLockMatchesTx(ctx, conn, now)
+			return refreshBanLockMatchesForAccountTx(ctx, conn, accountID, now)
 		}
 		return nil
 	})
@@ -412,7 +429,7 @@ SELECT ?1, ?2, ?3
          CROSS JOIN plan_renewal_locks o INDEXED BY idx_plan_renewal_locks_operator
            ON o.account_id = sub.account_id AND o.plan = sub.plan
           AND o.mode = 'period_end' AND o.source = 'operator' AND o.released_at_utc = ''
-          AND o.matched_ban_id > 0 AND ` + banMatchingOnSQL + `
+          AND o.matched_ban_id + o.matched_lock_id > 0 AND ` + banMatchingOnSQL + `
          WHERE NOT EXISTS (SELECT 1 FROM plan_renewal_locks n
                             WHERE n.account_id = o.account_id AND n.plan = o.plan
                               AND n.source = 'operator' AND n.mode = 'now'
@@ -429,16 +446,37 @@ func (s *Store) RecordFailedPlanPayment(ctx context.Context, subID string, perio
 	return err
 }
 
-// UnlockPlanRenewal releases every active lock of the plan. Renewal stays off
+const recordStoppedPlanSubscriptionSQL = `
+INSERT OR IGNORE INTO plan_stopped_subscriptions (stripe_subscription_id, account_id, plan, stopped_at_utc)
+SELECT ?1, ?2, ?3, ?4
+ WHERE EXISTS (SELECT 1 FROM plan_renewal_locks WHERE account_id = ?2 AND plan = ?3 AND source = 'operator' AND released_at_utc = '' AND ` + lockCountsSQL + `)
+    OR EXISTS (SELECT 1 FROM subscription_bans WHERE account_id = ?2 AND released_at_utc = '')`
+
+// RecordStoppedPlanSubscription records that an operator lock or ban ended
+// subID, so late payments remain recognized as Malibu-stopped even after a
+// matched lock is released or matching is turned off.
+func (s *Store) RecordStoppedPlanSubscription(ctx context.Context, accountID, plan, subID string, now time.Time) error {
+	accountID, subID = strings.TrimSpace(accountID), strings.TrimSpace(subID)
+	if accountID == "" || !ValidRenewalLockPlan(plan) || subID == "" {
+		return nil
+	}
+	_, err := s.changeRenewalLock(ctx, nil, recordStoppedPlanSubscriptionSQL,
+		subID, accountID, plan, now.UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// UnlockPlanRenewal releases every active lock of the plan, and those that they
+// caused on matched accounts. Renewal stays off
 // until the customer turns it on.
 func (s *Store) UnlockPlanRenewal(ctx context.Context, accountID, plan, note string, now time.Time) (changed bool, err error) {
 	accountID, note = strings.TrimSpace(accountID), strings.TrimSpace(note)
 	if accountID == "" || !ValidRenewalLockPlan(plan) || !validAccountFreezeNote(note) {
 		return false, ErrPlanInvalidInput
 	}
-	return s.changeRenewalLock(ctx, nil, `
+	at := now.UTC().Format(time.RFC3339Nano)
+	return s.changeRenewalLock(ctx, func(conn *sql.Conn) error { return releaseMatchLocksTx(ctx, conn, at, note) }, `
 UPDATE plan_renewal_locks SET released_at_utc = ?, release_note = ?
- WHERE account_id = ? AND plan = ? AND released_at_utc = ''`, now.UTC().Format(time.RFC3339Nano), note, accountID, plan)
+ WHERE account_id = ? AND plan = ? AND released_at_utc = ''`, at, note, accountID, plan)
 }
 
 // changeRenewalLock runs the query and, if it changed a row, also, in one
@@ -506,7 +544,9 @@ func (s *Store) RenewalLockStatusFor(ctx context.Context, accountID string, now 
 	if out.Matches, err = s.listSubscriptionMatches(ctx, accountID, now); err != nil {
 		return RenewalLockStatus{}, err
 	}
-	out.MatchedLocks, err = s.listRenewalLocks(ctx, `WHERE matched_ban_id IN (SELECT id FROM subscription_bans WHERE account_id = ?) AND matched_ban_id > 0`, accountID)
+	out.MatchedLocks, err = s.listRenewalLocks(ctx, `
+ WHERE matched_lock_id IN (SELECT id FROM plan_renewal_locks WHERE account_id = ?1) AND matched_lock_id > 0
+    OR matched_ban_id IN (SELECT id FROM subscription_bans WHERE account_id = ?1) AND matched_ban_id > 0`, accountID)
 	return out, err
 }
 
@@ -561,7 +601,7 @@ func (s *Store) ActiveRenewalLocks(ctx context.Context) ([]RenewalLock, error) {
 
 func (s *Store) listRenewalLocks(ctx context.Context, where string, args ...any) ([]RenewalLock, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc, released_at_utc, release_note, ban_id, matched_ban_id
+SELECT id, account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc, released_at_utc, release_note, ban_id, matched_ban_id, matched_lock_id
   FROM plan_renewal_locks `+where+` ORDER BY id DESC LIMIT ?`, append(args, renewalLockMaxRows)...)
 	if err != nil {
 		return nil, fmt.Errorf("renewal lock: list: %w", err)
@@ -570,7 +610,7 @@ SELECT id, account_id, plan, source, mode, stripe_subscription_id, note, locked_
 	out := []RenewalLock{}
 	for rows.Next() {
 		var l RenewalLock
-		if err := rows.Scan(&l.ID, &l.AccountID, &l.Plan, &l.Source, &l.Mode, &l.StripeSubscriptionID, &l.Note, &l.LockedAtUTC, &l.ReleasedAtUTC, &l.ReleaseNote, &l.BanID, &l.MatchedBanID); err != nil {
+		if err := rows.Scan(&l.ID, &l.AccountID, &l.Plan, &l.Source, &l.Mode, &l.StripeSubscriptionID, &l.Note, &l.LockedAtUTC, &l.ReleasedAtUTC, &l.ReleaseNote, &l.BanID, &l.MatchedBanID, &l.MatchedLockID); err != nil {
 			return nil, fmt.Errorf("renewal lock: scan: %w", err)
 		}
 		out = append(out, l)
@@ -607,7 +647,7 @@ SELECT id, account_id, tier, CASE WHEN ended THEN 'now' ELSE 'period_end' END, C
                     WHERE o.account_id = l.account_id AND o.plan = l.plan AND o.source = 'operator' AND o.released_at_utc = '' AND ` + lockCountsSQL + `) AS operator,
            EXISTS (SELECT 1 FROM plan_renewal_locks o INDEXED BY idx_plan_renewal_locks_operator
                     WHERE o.account_id = l.account_id AND o.plan = l.plan AND o.source = 'operator'
-                      AND o.mode = 'period_end' AND (o.stripe_subscription_id = l.stripe_subscription_id OR o.matched_ban_id > 0)
+                      AND o.mode = 'period_end' AND (o.stripe_subscription_id = l.stripe_subscription_id OR o.matched_ban_id + o.matched_lock_id > 0)
                       AND o.released_at_utc = '' AND ` + lockCountsSQL + `) AS operator_sub_end,
            EXISTS (SELECT 1 FROM plan_failed_payments f
                     WHERE f.stripe_subscription_id = CASE l.plan WHEN 'pass' THEN p.stripe_subscription_id ELSE s.stripe_subscription_id END
@@ -638,14 +678,14 @@ SELECT id, account_id, tier, CASE WHEN ended THEN 'now' ELSE 'period_end' END, C
       LEFT JOIN unlimited_subscriptions u ON l.plan = 'unlimited' AND u.account_id = l.account_id
             AND u.status IN (` + unlimitedLiveStatusSQL + `) AND u.status <> 'incomplete'
       LEFT JOIN unlimited_subscriptions s ON l.plan = 'unlimited' AND s.account_id = l.account_id
-            AND s.stripe_subscription_id = CASE WHEN l.matched_ban_id > 0 THEN COALESCE((
+            AND s.stripe_subscription_id = CASE WHEN l.matched_ban_id + l.matched_lock_id > 0 THEN COALESCE((
                   SELECT x.stripe_subscription_id FROM unlimited_subscriptions x
                    WHERE x.account_id = l.account_id AND x.status = 'canceled' ORDER BY x.id DESC LIMIT 1
                 ), l.stripe_subscription_id) ELSE l.stripe_subscription_id END
             AND s.status = 'canceled' AND s.canceled_at_ms >= ` + lockedAtStripeMsSQL + `
             AND EXISTS (SELECT 1 FROM unlimited_subscription_invoices i WHERE i.stripe_subscription_id = s.stripe_subscription_id AND i.charge_id > 0)
       LEFT JOIN pass_subscriptions p ON l.plan = 'pass' AND p.account_id = l.account_id
-            AND p.stripe_subscription_id = CASE WHEN l.matched_ban_id > 0 THEN COALESCE((
+            AND p.stripe_subscription_id = CASE WHEN l.matched_ban_id + l.matched_lock_id > 0 THEN COALESCE((
                   SELECT x.stripe_subscription_id FROM pass_subscriptions x
                    WHERE x.account_id = l.account_id AND x.status <> 'incomplete' ORDER BY x.id DESC LIMIT 1
                 ), l.stripe_subscription_id) ELSE l.stripe_subscription_id END
@@ -653,7 +693,17 @@ SELECT id, account_id, tier, CASE WHEN ended THEN 'now' ELSE 'period_end' END, C
        AND NOT EXISTS (SELECT 1 FROM plan_renewal_locks e INDEXED BY idx_plan_renewal_locks_account
             WHERE e.account_id = l.account_id AND e.plan = l.plan AND e.released_at_utc = '' AND ` + lockCountsSQL + `
               AND ((l.mode = 'period_end' AND e.mode = 'now')
-                OR (e.mode = l.mode AND e.id < l.id AND e.stripe_subscription_id = l.stripe_subscription_id)))))
+                OR (e.mode = l.mode AND e.id < l.id
+                    AND ((e.stripe_subscription_id = l.stripe_subscription_id
+                          AND (l.plan <> 'pass' OR l.matched_ban_id + l.matched_lock_id = 0 OR COALESCE(p.stripe_subscription_id, '') = l.stripe_subscription_id))
+                         OR (e.matched_ban_id + e.matched_lock_id > 0 AND l.matched_ban_id + l.matched_lock_id > 0)
+                         OR (e.source = 'operator' AND l.source = 'operator' AND (e.stripe_subscription_id = '' OR l.stripe_subscription_id = ''))
+                         OR (l.plan = 'unlimited' AND e.source = 'operator' AND l.source = 'operator')
+                         OR (l.plan = 'pass' AND COALESCE(p.stripe_subscription_id, '') <> ''
+                             AND (e.stripe_subscription_id = p.stripe_subscription_id
+                                  OR (e.matched_ban_id + e.matched_lock_id > 0
+                                      AND p.stripe_subscription_id = (SELECT x.stripe_subscription_id FROM pass_subscriptions x
+                                           WHERE x.account_id = l.account_id AND x.status <> 'incomplete' ORDER BY x.id DESC LIMIT 1))))))))))
  WHERE NOT ended OR ((banned OR (operator_sub_end AND unpaid AND mode = 'period_end')) AND ended_ms > 0 AND ended_ms <= ?2 AND ended_ms > ?4)
  ORDER BY id LIMIT ?3`
 

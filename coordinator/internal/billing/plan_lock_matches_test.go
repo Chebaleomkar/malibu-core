@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 )
 
-// lockMatchFixture has the banned account "a" and its matched account
+// lockMatchFixture has the banned or locked account "a" and its matched account
 // "m", which share the card fp_1, and "o", which shares nothing.
 type lockMatchFixture struct {
 	*testing.T
@@ -126,6 +127,12 @@ func (f *lockMatchFixture) releaseMatch(acct string) {
 	}
 }
 
+func (f *lockMatchFixture) signals() (n int) {
+	f.Helper()
+	f.must(f.s.db.QueryRow(`SELECT COUNT(*) FROM plan_lock_signals`).Scan(&n))
+	return n
+}
+
 // A ban that stopped a plan stops the same plan of a matched account at the end
 // of its period, also after a "now" ban. Its other plan runs on and is shown.
 func TestBanStopsSamePlanOfMatchedAccount(t *testing.T) {
@@ -162,7 +169,7 @@ func TestBanStopsSamePlanOfMatchedAccount(t *testing.T) {
 				t.Fatalf("status %+v %v", st, err)
 			}
 			for _, l := range st.Locks {
-				if l.MatchedBanID != st.Matches[0].BanID || l.BanID != 0 || l.Mode != "period_end" || l.StripeSubscriptionID == "" {
+				if l.MatchedBanID != st.Matches[0].BanID || l.MatchedLockID != 0 || l.BanID != 0 || l.Mode != "period_end" || l.StripeSubscriptionID == "" {
 					t.Fatalf("lock %+v", l)
 				}
 			}
@@ -267,25 +274,229 @@ func TestLaterMatchStopsSamePlan(t *testing.T) {
 		"sign-in":                  func(f *lockMatchFixture) { f.signIn("a", "a"); f.signIn("l", "a") },
 		"matching turned on later": func(f *lockMatchFixture) { f.matching(false); f.card("l", "fp_1"); f.matching(true) },
 	} {
-		t.Run(name, func(t *testing.T) {
-			f := newLockMatchFixture(t, true)
-			f.pass("l", "pass_plus")
-			f.unlimited("l")
-			f.ban("a", PlanLock{"pass", "period_end", "sub_a"})
-			f.stops()
-			match(f)
-			f.stops("l pass period_end sub_p_l")
-			f.refresh()
-			f.stops("l pass period_end sub_p_l")
-		})
+		for _, banned := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, banned %v", name, banned), func(t *testing.T) {
+				f := newLockMatchFixture(t, true)
+				f.pass("l", "pass_plus")
+				f.unlimited("l")
+				if banned {
+					f.ban("a", PlanLock{"pass", "period_end", "sub_a"})
+				} else {
+					f.lock("a", "pass")
+				}
+				f.stops()
+				match(f)
+				f.stops("l pass period_end sub_p_l")
+				f.refresh()
+				f.stops("l pass period_end sub_p_l")
+			})
+		}
 	}
 }
 
-// The email of a matched account: one per plan, with the sentence of a ban.
+// A lock of a matched account also covers a subscription that it does not name.
+func TestMatchedLockCoversLaterSubscription(t *testing.T) {
+	f := newLockMatchFixture(t, true)
+	f.must(f.s.NoteSubscriptionCard(f.ctx, "m", "fp_1", f.now))
+	f.lock("a", "pass")
+	f.pass("m", "pass")
+	f.stops("m pass period_end sub_p_m")
+	f.must(f.s.RecordFailedPlanPayment(f.ctx, "sub_p_m", 1, f.now))
+	f.must(f.s.RecordFailedPlanPayment(f.ctx, "sub_p_o", 1, f.now))
+	var subs string
+	f.must(f.s.db.QueryRowContext(f.ctx, `SELECT COALESCE(GROUP_CONCAT(stripe_subscription_id), '') FROM plan_failed_payments`).Scan(&subs))
+	if subs != "sub_p_m" {
+		t.Fatalf("failed payments of %q", subs)
+	}
+}
+
+// Bans and non-renewals without sign-ins are listed in pages, each account once.
+func TestWithoutSignInsPages(t *testing.T) {
+	f := newLockMatchFixture(t, true)
+	want := map[string]int{}
+	for i := range 5 {
+		ban, lock := fmt.Sprintf("b%d", i), fmt.Sprintf("l%d", i)
+		f.ban(ban)
+		f.lock(lock, "pass")
+		f.lock(lock, "unlimited")
+		want[ban], want[lock] = 1, 1
+	}
+	got, before := map[string]int{}, int64(0)
+	for page := 0; page == 0 || before > 0; page++ {
+		accounts, next, err := f.s.BansWithoutSignInsBefore(f.ctx, before, 3)
+		f.must(err)
+		if next > 0 && before > 0 && next >= before {
+			t.Fatalf("cursor %d after %d", next, before)
+		}
+		for _, a := range accounts {
+			got[a]++
+		}
+		before = next
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("listed %v, want %v", got, want)
+	}
+}
+
+// Without a ban a non-renewal refuses and stops the same plan on a matched
+// account, and nothing else there.
+func TestNonRenewalStopsSamePlanOfMatchedAccount(t *testing.T) {
+	f := newLockMatchFixture(t, true)
+	f.pass("m", "pass_plus")
+	f.unlimited("m")
+	f.lock("a", "pass")
+	f.stops("m pass period_end sub_p_m")
+	f.buy("m", "pass", ErrPlanNotRenewed)
+	f.resume("m", "pass", ErrPlanNotRenewed)
+	f.buy("m", "unlimited", nil)
+	f.resume("m", "unlimited", nil)
+	f.buy("o", "pass", nil)
+
+	// The account does not need a running plan to be refused.
+	f.must(f.s.NoteSubscriptionCard(f.ctx, "new", "fp_1", f.now))
+	f.buy("new", "pass", ErrPlanNotRenewed)
+	f.buy("new", "unlimited", nil)
+	if got, err := f.s.BansWithoutSignIns(f.ctx, 10); err != nil || !slices.Equal(got, []string{"a"}) {
+		t.Fatalf("without sign-ins %v %v", got, err)
+	}
+	f.signIn("a", "a")
+	f.signIn("new2", "a")
+	f.buy("new2", "pass", ErrPlanNotRenewed)
+	if got, err := f.s.BansWithoutSignIns(f.ctx, 10); err != nil || len(got) != 0 {
+		t.Fatalf("without sign-ins %v %v", got, err)
+	}
+	// A matched account matches no further one.
+	f.card("m", "fp_m")
+	f.refresh()
+	f.must(f.s.NoteSubscriptionCard(f.ctx, "far", "fp_m", f.now))
+	f.buy("far", "pass", nil)
+	// The cards of a lock without a ban are not for the Radar list.
+	if got, err := f.s.BannedCardsToList(f.ctx, "rsl_1", f.now, 10); err != nil || len(got) != 0 {
+		t.Fatalf("cards for Radar %v %v", got, err)
+	}
+	st, err := f.s.RenewalLockStatusFor(f.ctx, "a", f.now)
+	if err != nil || len(st.MatchedLocks) != 3 || st.MatchedLocks[0].MatchedLockID != st.Locks[0].ID || len(st.Matches) != 0 {
+		t.Fatalf("status %+v %v", st, err)
+	}
+
+	// The match of one account is released, then the lock itself.
+	f.releaseMatch("m")
+	f.refresh()
+	f.must(f.s.NoteSubscriptionCard(f.ctx, "m", "fp_1", f.now))
+	f.stops()
+	f.buy("m", "pass", nil)
+	f.resume("m", "pass", nil)
+	f.buy("new", "pass", ErrPlanNotRenewed)
+	if f.signals() == 0 {
+		t.Fatal("no signals of an active lock")
+	}
+	f.matching(false)
+	f.buy("new", "pass", nil)
+	f.buy("a", "pass", ErrPlanNotRenewed)
+	if n := f.signals(); n != 0 {
+		t.Fatalf("%d signals kept while off", n)
+	}
+	f.matching(true)
+	f.buy("new", "pass", ErrPlanNotRenewed)
+	f.buy("m", "pass", nil)
+	if changed, err := f.s.UnlockPlanRenewal(f.ctx, "a", "pass", "reviewed", f.now); err != nil || !changed {
+		t.Fatalf("%v %v", changed, err)
+	}
+	f.refresh()
+	for _, acct := range []string{"a", "m", "new", "new2"} {
+		f.buy(acct, "pass", nil)
+	}
+	if n := f.signals(); n != 0 {
+		t.Fatalf("%d signals kept after the lock", n)
+	}
+}
+
+// Off, an automatic non-renewal, and a closed account.
+func TestNonRenewalMatchLimits(t *testing.T) {
+	f := newLockMatchFixture(t, false)
+	f.pass("m", "pass")
+	f.lock("a", "pass")
+	f.refresh()
+	f.must(f.s.NoteSubscriptionCard(f.ctx, "m", "fp_1", f.now))
+	f.stops()
+	f.buy("m", "pass", nil)
+	if n := f.signals(); n != 0 {
+		t.Fatalf("%d signals while off", n)
+	}
+
+	f = newLockMatchFixture(t, true)
+	f.pass("m", "pass")
+	f.pass("a", "pass")
+	if _, err := f.s.LockPlanRenewal(f.ctx, "a", "pass", "automatic", "period_end", "sub_p_a", "deep", f.now); err != nil {
+		t.Fatal(err)
+	}
+	f.refresh()
+	f.stops()
+	f.buy("m", "pass", nil)
+
+	f = newLockMatchFixture(t, true)
+	f.lock("a", "pass")
+	f.card("a", "fp_2")
+	if _, err := f.s.CloseAccount(f.ctx, "a", f.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.EraseClosedAccount(f.ctx, "a", f.now); err != nil {
+		t.Fatal(err)
+	}
+	f.must(f.s.NoteSubscriptionCard(f.ctx, "back", "fp_2", f.now))
+	f.buy("back", "pass", ErrPlanNotRenewed)
+
+	// Sign-in hashes recorded before closure survive while the lock stays active.
+	f = newLockMatchFixture(t, true)
+	f.lock("a", "pass")
+	f.signIn("a", "d")
+	if _, err := f.s.CloseAccount(f.ctx, "a", f.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.EraseClosedAccount(f.ctx, "a", f.now); err != nil {
+		t.Fatal(err)
+	}
+	f.signIn("back_si", "d")
+	f.buy("back_si", "pass", ErrPlanNotRenewed)
+
+	// An operator lock recorded with a ban never stores plan_lock_signals.
+	f = newLockMatchFixture(t, true)
+	f.ban("a", PlanLock{"pass", "period_end", ""})
+	if n := f.signals(); n != 0 {
+		t.Fatalf("%d plan lock signals for a ban lock", n)
+	}
+}
+
+// A non-renewal that becomes a ban covers every plan of the matched account, and
+// one that was there before the ban stays after it.
+func TestNonRenewalUpgradedToBan(t *testing.T) {
+	f := newLockMatchFixture(t, true)
+	f.pass("m", "pass")
+	f.unlimited("m")
+	f.lock("a", "pass")
+	f.buy("m", "unlimited", nil)
+	f.ban("a", PlanLock{"unlimited", "period_end", "sub_a"})
+	f.buy("m", "unlimited", ErrSubscriptionsUnavailable)
+	f.buy("m", "pass", ErrSubscriptionsUnavailable)
+	f.stops("m pass period_end sub_p_m", "m unlimited period_end sub_u_m")
+	if _, err := f.s.UnbanSubscriptions(f.ctx, "a", "reviewed", f.now); err != nil {
+		t.Fatal(err)
+	}
+	f.refresh()
+	f.stops("m pass period_end sub_p_m")
+	f.buy("m", "unlimited", nil)
+	f.buy("m", "pass", ErrPlanNotRenewed)
+	// The operator's own lock of the matched account is a lock of its own.
+	f.lock("m", "pass")
+	f.releaseMatch("m")
+	f.buy("m", "pass", ErrPlanNotRenewed)
+}
+
+// The email of a matched account: one per plan, with the sentence of its cause.
 func TestMatchedPlanNotices(t *testing.T) {
 	f := newLockMatchFixture(t, true)
 	f.pass("m", "pass")
-	f.ban("a", PlanLock{"pass", "period_end", "sub_a"})
+	f.lock("a", "pass")
 	notices := func(want ...string) {
 		t.Helper()
 		list, err := f.s.ListPlanNonRenewalNotices(f.ctx, 0, 100, f.now.Add(time.Hour))
@@ -302,6 +513,8 @@ func TestMatchedPlanNotices(t *testing.T) {
 	}
 	notices() // Stripe did not confirm yet
 	mustExecTest(t, f.s, `UPDATE pass_subscriptions SET cancel_at_period_end = 1`)
+	notices("pass period_end operator banned=false")
+	f.ban("a")
 	notices("pass period_end operator banned=true")
 	f.matching(false)
 	notices()
@@ -315,17 +528,107 @@ func TestMatchedPlanNotices(t *testing.T) {
 func TestPlanLockCauseSchema(t *testing.T) {
 	f := newLockMatchFixture(t, true)
 	f.pass("m", "pass")
-	f.ban("a", PlanLock{"pass", "period_end", "sub_a"})
+	f.lock("a", "pass")
 	f.lock("m", "pass") // next to the one of the match
-	if _, err := f.s.db.Exec(`UPDATE plan_renewal_locks SET matched_ban_id = 7, released_at_utc = 'x' WHERE matched_ban_id > 0`); err == nil {
+	if _, err := f.s.db.Exec(`UPDATE plan_renewal_locks SET matched_lock_id = 7, released_at_utc = 'x' WHERE matched_lock_id > 0`); err == nil {
 		t.Fatal("the cause of a lock can change")
 	}
+	if _, err := f.s.db.Exec(`UPDATE plan_renewal_locks SET matched_ban_id = 7, released_at_utc = 'x' WHERE matched_lock_id > 0`); err == nil {
+		t.Fatal("the ban cause of a lock can change")
+	}
 	f.must(f.s.ensureRenewalLockTables(f.ctx))
-	f.must(f.s.ensurePlanLockCause(f.ctx))
+	f.must(f.s.ensurePlanLockMatchTables(f.ctx))
 	if st, err := f.s.RenewalLockStatusFor(f.ctx, "m", f.now); err != nil || len(st.Locks) != 2 {
 		t.Fatalf("locks %+v %v", st.Locks, err)
 	}
 	if changed, err := f.s.LockPlanRenewal(f.ctx, "m", "pass", "operator", "period_end", "", "again", f.now); err != nil || changed {
 		t.Fatalf("a repeated lock %v %v", changed, err)
+	}
+}
+
+// Duplicate non-renewal emails are suppressed when a matched lock with no
+// stored subscription ID and a subscription-bearing lock resolve to the same
+// subscription, without letting an older automatic lock hide a newer one.
+func TestMatchedPlanNoticesDedupResolvedSub(t *testing.T) {
+	f := newLockMatchFixture(t, true)
+	f.lock("a", "pass") // creates matched lock on "m" with stripe_subscription_id = ''
+	f.matching(false)
+	f.pass("m", "pass")
+	mustExecTest(t, f.s, `UPDATE pass_subscriptions SET cancel_at_period_end = 1 WHERE account_id = 'm'`)
+	// Automatic lock on the same sub_p_m after the matched lock.
+	if _, err := f.s.LockPlanRenewal(f.ctx, "m", "pass", "automatic", "period_end", "sub_p_m", "deep", f.now); err != nil {
+		t.Fatal(err)
+	}
+	f.matching(true)
+	list, err := f.s.ListPlanNonRenewalNotices(f.ctx, 0, 100, f.now.Add(time.Hour))
+	f.must(err)
+	count := 0
+	for _, n := range list {
+		if n.AccountID == "m" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("got %d notices for m, want 1: %+v", count, list)
+	}
+
+	// An older automatic lock on sub_1 must not suppress a matched lock whose
+	// resolved Pass subscription rotated to sub_2.
+	f = newLockMatchFixture(t, true)
+	f.pass("m", "pass") // sub_p_m
+	if _, err := f.s.LockPlanRenewal(f.ctx, "m", "pass", "automatic", "period_end", "sub_p_m", "deep", f.now); err != nil {
+		t.Fatal(err)
+	}
+	f.lock("a", "pass") // matched lock on "m" stores stripe_subscription_id = 'sub_p_m'
+	f.matching(false)
+	mustExecTest(t, f.s, `UPDATE pass_subscriptions SET status = 'canceled' WHERE stripe_subscription_id = 'sub_p_m'`)
+	mustExecTest(t, f.s, `INSERT INTO pass_subscriptions (account_id, tier, stripe_subscription_id, status, cancel_at_period_end, current_period_start_ms, current_period_end_ms, created_at_utc, updated_at_utc) VALUES ('m', 'pass', 'sub_p_m2', 'active', 1, ?, ?, '', '')`,
+		f.now.UnixMilli(), f.now.Add(PlanDuration).UnixMilli())
+	f.matching(true)
+	list, err = f.s.ListPlanNonRenewalNotices(f.ctx, 0, 100, f.now.Add(time.Hour))
+	f.must(err)
+	count = 0
+	for _, n := range list {
+		if n.AccountID == "m" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("rotated sub: got %d notices for m, want 1: %+v", count, list)
+	}
+}
+
+// A Pass stopped under a matched lock with an empty or stale stored
+// subscription ID stays recognized as Malibu-stopped after release or toggle off.
+func TestMatchedPlanStopRecordedPersists(t *testing.T) {
+	f := newLockMatchFixture(t, true)
+	f.lock("a", "pass") // matched lock on "m" has stripe_subscription_id = ''
+	f.matching(false)
+	f.pass("m", "pass")
+	f.matching(true)
+	f.must(f.s.RecordStoppedPlanSubscription(f.ctx, "m", "pass", "sub_p_m", f.now))
+	f.releaseMatch("m")
+	if err := subscriptionStoppedQ(f.ctx, f.s.db, "m", "pass", "sub_p_m"); !errors.Is(err, ErrPlanNotRenewed) {
+		t.Fatalf("after release: %v", err)
+	}
+	f.matching(false)
+	if err := subscriptionStoppedQ(f.ctx, f.s.db, "m", "pass", "sub_p_m"); !errors.Is(err, ErrPlanNotRenewed) {
+		t.Fatalf("after matching off: %v", err)
+	}
+}
+
+// PlanStoppedDirect ignores locks matched from another account.
+func TestPlanStoppedDirectIgnoresMatchedLock(t *testing.T) {
+	f := newLockMatchFixture(t, true)
+	f.lock("a", "pass")
+	if stopped, err := f.s.PlanStopped(f.ctx, "m", "pass", ""); err != nil || !stopped {
+		t.Fatalf("PlanStopped: %v %v", stopped, err)
+	}
+	if stopped, err := f.s.PlanStoppedDirect(f.ctx, "m", "pass", ""); err != nil || stopped {
+		t.Fatalf("PlanStoppedDirect: %v %v", stopped, err)
+	}
+	f.lock("m", "pass")
+	if stopped, err := f.s.PlanStoppedDirect(f.ctx, "m", "pass", ""); err != nil || !stopped {
+		t.Fatalf("PlanStoppedDirect after own lock: %v %v", stopped, err)
 	}
 }
