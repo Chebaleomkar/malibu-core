@@ -279,8 +279,10 @@ type PassPlanCatalogEntry struct {
 	WaitlistEnabled bool   `json:"waitlist_enabled"`
 	// WaitlistLine means that the waitlist is a line in which inviting friends
 	// moves people up.
-	WaitlistLine bool                  `json:"waitlist_line"`
-	Tiers        []PassPlanCatalogTier `json:"tiers"`
+	WaitlistLine bool `json:"waitlist_line"`
+	// Leaderboard is set while the waitlist is a line, unless it is turned off.
+	Leaderboard *PassLeaderboard      `json:"leaderboard,omitempty"`
+	Tiers       []PassPlanCatalogTier `json:"tiers"`
 }
 
 // PassStatus is an authenticated account's Pass status and usage summary.
@@ -747,6 +749,9 @@ func (s *Store) PassPlanCatalogEntry(ctx context.Context, now time.Time) (PassPl
 			SoldOut:         seatsLeft == 0,
 			Sale:            sale,
 		})
+	}
+	if b := s.passBoard(ctx, utcNow(now)); b != nil {
+		entry.Leaderboard = &b.public
 	}
 	return entry, nil
 }
