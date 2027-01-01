@@ -133,7 +133,6 @@ test-catalog-lane:
 # pricing recovery helper's dist test. Slower; CI runs it as its own job.
 test-catalog-lane-e2e:
 	bash scripts/test-catalog-content-release.sh
-	bash coordinator/dist/test/coordinator_pricing_recover.test.sh
 
 GO_MODULES := ehbp coordinator gateway verify relayblind ss58 test/integration test/network-harness
 

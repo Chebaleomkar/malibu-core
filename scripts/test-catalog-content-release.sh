@@ -76,6 +76,26 @@ grep -qF 'install -m 0640 "$root/.row-continuity-target" "$scratch/check/.row-co
   fail "dry-load must carry the live .row-continuity-target into the validation root"
 note() { printf '[test-catalog-content-release] %s\n' "$*"; }
 
+# Sections. Each case section starts from setup_env and runs alone, so CI gives
+# every one its own runner: CCR_SECTION=<index>/<total>, from 0. Unset runs them all.
+# The total must match, and every process meets every section call, so neither the
+# CI matrix nor SECTIONS can fall behind the sections below.
+SECTIONS=6
+CCR_SECTION="${CCR_SECTION:-}"
+if [ -n "$CCR_SECTION" ]; then
+  [[ "$CCR_SECTION" =~ ^[0-9]+/$SECTIONS$ ]] && [ "${CCR_SECTION%/*}" -lt "$SECTIONS" ] ||
+    fail "CCR_SECTION=$CCR_SECTION is not one of 0/$SECTIONS..$((SECTIONS - 1))/$SECTIONS"
+fi
+section() {
+  [ "$1" -lt "$SECTIONS" ] || fail "section $1 needs SECTIONS and the CI matrix raised"
+  [ -z "$CCR_SECTION" ] || [ "${CCR_SECTION%/*}" -eq "$1" ]
+}
+
+# The recovery test runs before the stubs below go on PATH: it needs the real flock.
+if section 5; then
+  bash "$root/coordinator/dist/test/coordinator_pricing_recover.test.sh"
+fi
+
 export CCR_UID; CCR_UID="$(id -u)"
 free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
 export BUYER_PORT PROVIDER_PORT CANARY_PORT
@@ -1164,6 +1184,7 @@ window_is() { # <label> <expected, space-separated>
 }
 NEW_DIR_GLOB="test-new-v1-"
 
+if section 0; then
 # ---------------------------------------------------------------------------
 # Preflight.
 # ---------------------------------------------------------------------------
@@ -1483,6 +1504,9 @@ note "ok: bundle release live exclusions come from its first committed ledger ro
 rm -f "$CCR_TEST_CTL/compare-match"
 git -C "$R" update-ref refs/remotes/origin/main "$COMMIT"
 
+fi
+
+if section 1; then
 # ---------------------------------------------------------------------------
 # Deploy.
 # ---------------------------------------------------------------------------
@@ -1683,6 +1707,10 @@ live_unchanged "held lock"
 kill "$LOCK_PID" 2>/dev/null || true; wait "$LOCK_PID" 2>/dev/null || true; LOCK_PID=""
 note "ok: deploy refused while a renewal/deploy holds the Pearl lock"
 
+fi
+
+# The three pricing sections share the helpers and the acknowledged digest below.
+if section 2 || section 3 || section 4; then
 # ---------------------------------------------------------------------------
 # #1693 pricing releases.
 # ---------------------------------------------------------------------------
@@ -1748,6 +1776,16 @@ prior_pair "pricing preflight"
 [ -z "$(ls "$CCR_RTMP")" ] || fail "pricing preflight left its Pearl scratch dir"
 note "ok: pricing preflight GO (verdict digests, pinned names, price table, nothing changed)"
 
+pricing_no_go() { # <label> <check> <commit>
+  runc "${3:-$PRICE_COMMIT}" --preflight
+  [ "$RC" -eq 3 ] || fail "$1: pricing preflight must be NO_GO (rc=$RC): $(tail -n 5 "$T/err")"
+  [ "$(verdict_check "$2")" = false ] || fail "$1: check $2 must fail: $(cat "$T/out")"
+  prior_pair "$1"
+  note "ok: pricing NO_GO $1 ($2)"
+}
+fi
+
+if section 2; then
 # Deploy without the acknowledgement / with a wrong one: refused, nothing changed.
 runc "$PRICE_COMMIT" --deploy
 [ "$RC" -eq 3 ] && grep -q "re-run with --pricing-diff-sha256 $PDIFF" "$T/out" || fail "a pricing deploy without the ack must refuse (rc=$RC): $(tail -n 5 "$T/out")"
@@ -1891,14 +1929,10 @@ grep -q "/tier2-trust-root.yaml ok\$" "$CCR_TEST_CTL/verify-directory-calls.log"
   fail "an unpinned journal must verify with the shipped trust root: $(cat "$CCR_TEST_CTL/verify-directory-calls.log" 2>/dev/null)"
 note "ok: an unpinned verified journal is finalized with the operator's sha-pinned trust root"
 
+fi
+
+if section 3; then
 # NO_GO before any mutation.
-pricing_no_go() { # <label> <check> <commit>
-  runc "${3:-$PRICE_COMMIT}" --preflight
-  [ "$RC" -eq 3 ] || fail "$1: pricing preflight must be NO_GO (rc=$RC): $(tail -n 5 "$T/err")"
-  [ "$(verdict_check "$2")" = false ] || fail "$1: check $2 must fail: $(cat "$T/out")"
-  prior_pair "$1"
-  note "ok: pricing NO_GO $1 ($2)"
-}
 setup_env; mkdir -p "$CCR_FAKE/opt/macprovider/.coordinator-deploy-rollback"; pricing_no_go "foreign deploy recovery state" pricing_host_state
 grep -q 'coordinator deploy rollback snapshot present' "$T/out" || fail "foreign state must be named"
 setup_env; printf '#!/bin/sh\n# pre-guard copy\n' >"$CCR_FAKE/usr/local/sbin/malibu-station-update"; pricing_no_go "installed writer hash mismatch" pricing_host_state
@@ -2011,6 +2045,9 @@ RC=0; (cd "$R" && bash scripts/catalog-content-release.sh --recover-pricing-txn)
 [ "$RC" -eq 0 ] && grep -q 'no pricing transaction journal' "$T/out" || fail "--recover-pricing-txn with no journal must be a no-op (rc=$RC)"
 note "ok: lease lost -> journal kept, every writer refuses, --recover-pricing-txn restores the prior pair"
 
+fi
+
+if section 4; then
 # A name pinned by the saved preflight verdict: a new request-log name after
 # preflight does not invalidate the acknowledgement (no new move).
 setup_env
@@ -2151,4 +2188,10 @@ prior_pair "recover against a booting coordinator"
 git -C "$R" update-ref refs/remotes/origin/main "$COMMIT"
 note "ok: E2 V8 --recover-pricing-txn waits for a booting coordinator instead of killing it"
 
-printf '[test-catalog-content-release] ok: preflight, deploy, evidence rollback (a-d), HUP-rejected restart, interrupt/lease-lost, lease refusal, pricing lane (#1693)\n'
+fi
+
+if [ -n "$CCR_SECTION" ]; then
+  note "ok: section $CCR_SECTION"
+else
+  printf '[test-catalog-content-release] ok: preflight, deploy, evidence rollback (a-d), HUP-rejected restart, interrupt/lease-lost, lease refusal, pricing lane (#1693)\n'
+fi

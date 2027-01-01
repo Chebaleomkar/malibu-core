@@ -438,6 +438,10 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        section: [0, 1, 2, 3, 4, 5]
     steps:
       - name: Skipped on pin-only TEE compose PR
         if: needs.classify.outputs.pin_only == '1'
@@ -467,6 +471,8 @@ jobs:
 
       - name: Catalog content lane end-to-end and pricing recovery tests
         if: needs.classify.outputs.pin_only != '1'
+        env:
+          CCR_SECTION: ${{ matrix.section }}/${{ strategy.job-total }}
         run: make test-catalog-lane-e2e
 
   golden-paths:
