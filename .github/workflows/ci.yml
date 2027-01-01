@@ -692,7 +692,7 @@ jobs:
 
       - name: Checker mutation tests, image-inputs id, app_compose verifier, PR classifier
         run: |
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/run_unittests_parallel.py --jobs 4 \
             scripts.tests.test_check_tee_compose \
             scripts.tests.test_check_tee_caddyfile \
             scripts.tests.test_tee_image_inputs \
@@ -704,7 +704,7 @@ jobs:
       - name: Env-file check and roll-script tests
         run: |
           node --version
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/run_unittests_parallel.py --jobs 12 \
             scripts.tests.test_check_env_file \
             scripts.tests.test_prod_caddy_supervisor \
             scripts.tests.test_gateway_roll \

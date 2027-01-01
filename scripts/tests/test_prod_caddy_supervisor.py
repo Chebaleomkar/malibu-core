@@ -35,10 +35,11 @@ assert sys.argv[1:] == ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", 
 srv = socket.socket()
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", int(os.environ["FAKE_CADDY_PORT"])))
-srv.listen(64)
-srv.settimeout(0.05)
+# Logged before it listens: a test reads the log as soon as it can connect.
 with open(os.environ["FAKE_CADDY_LOG"], "a") as f:
     f.write("start %d\\n" % os.getpid())
+srv.listen(64)
+srv.settimeout(0.05)
 stopping = threading.Event()
 signal.signal(signal.SIGTERM, lambda *_: stopping.set())
 def serve(conn):
