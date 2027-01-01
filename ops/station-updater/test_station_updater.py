@@ -1784,12 +1784,24 @@ class PearlUpdaterTests(unittest.TestCase):
         )
         self.updater.cutover = None
         seen = []
-        self.updater.complete_cutover_forward = mock.Mock(side_effect=lambda: seen.append(self.updater.cutover))
+
+        def complete_forward():
+            seen.append(self.updater.cutover)
+            # The real handoff stops the legacy gateway; it has drained by now.
+            self.running_units.discard("macprovider-gateway.service")
+
+        self.updater.complete_cutover_forward = mock.Mock(side_effect=complete_forward)
+        self.updater.raise_critical_alert = mock.Mock()
         self.updater.restore_transaction = mock.Mock(side_effect=AssertionError("rolled back past the handoff"))
         self.updater.release_buyer_hold_best_effort = mock.Mock()
         self.assertTrue(self.updater.reconcile())
         self.updater.complete_cutover_forward.assert_called_once_with()
         self.assertEqual(seen, [updater_module.CutoverPlan("blue", False)])
+        # The committed cutover waited out the legacy gateway, without an alert.
+        self.updater.audit.assert_any_call(
+            "rollout_check", "success", check="macprovider-gateway.service to exit"
+        )
+        self.updater.raise_critical_alert.assert_not_called()
         # Nothing of the recovered rollout carries into a following apply.
         self.assertIsNone(self.updater.cutover)
         self.assertFalse(self.updater.compatible_schema_change)
@@ -1798,6 +1810,21 @@ class PearlUpdaterTests(unittest.TestCase):
         self.assertEqual(self.updater.previous_versions, {})
         self.assertIsNone(self.updater._gateway_unit)
         self.assertTrue(self.updater.post_commit_pending)
+
+    def test_a_legacy_gateway_that_never_exits_alerts_after_the_full_wait(self):
+        self.cutover_fixture()
+        clock = [100.0]
+        self.updater.sleep = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+        self.updater.raise_critical_alert = mock.Mock()
+        self.updater.retire_legacy_gateway = mock.Mock(side_effect=AssertionError("retired while running"))
+        with mock.patch.object(updater_module.time, "monotonic", side_effect=lambda: clock[0]):
+            self.updater.retire_legacy_gateway_after_commit()
+        self.assertEqual(clock[0], 520.0)
+        self.updater.raise_critical_alert.assert_called_once_with(
+            updater_module.GATEWAY_COLOR_CONVERGE_ALERT,
+            color="legacy",
+            reason="timeout waiting for macprovider-gateway.service to exit",
+        )
 
     def test_reconcile_abandons_a_cutover_only_when_asked_and_only_past_the_handoff(self):
         release = self.cutover_fixture()
