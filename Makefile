@@ -13,6 +13,17 @@ test: test-coordinator test-gateway test-verify test-relayblind test-ss58 test-i
 test-coordinator:
 	cd coordinator && go test -timeout 30m ./...
 
+# CI runs test-coordinator as two jobs: these packages run their tests one after
+# another, so each is split over processes; everything else runs in one go test.
+COORDINATOR_SPLIT := billing|buyer
+
+test-coordinator-split:
+	set -e; for p in $$(echo '$(COORDINATOR_SPLIT)' | tr '|' ' '); do \
+		python3 scripts/ci/run_go_tests_parallel.py --dir coordinator --jobs 4 ./internal/$$p; done
+
+test-coordinator-rest:
+	cd coordinator && all=$$(go list ./...) && rest=$$(echo "$$all" | grep -vE '/internal/($(COORDINATOR_SPLIT))$$') && go test -timeout 30m $$rest
+
 test-coordinator-race:
 	cd coordinator && go test -race -timeout 30m $$(go list ./... | grep -v '/internal/billing$$')
 
@@ -29,9 +40,15 @@ lint-coordinator:
 	}
 	cd coordinator && golangci-lint run --config=.golangci.yml ./...
 
-test-gateway:
+# CI runs the two halves as two jobs.
+test-gateway: test-gateway-rest test-gateway-router
+
+test-gateway-rest:
 	cd ehbp && go test -race -count=1 ./...
-	cd gateway && go test ./...
+	cd gateway && all=$$(go list ./...) && rest=$$(echo "$$all" | grep -v '/internal/router$$') && go test $$rest
+
+test-gateway-router:
+	python3 scripts/ci/run_go_tests_parallel.py --dir gateway --jobs 4 ./internal/router
 	cd gateway && go test -race -count=1 -run 'OfflineReplay|RoutedOfflineReplay|AmbiguousAdmit|OfflineSealed' ./internal/router
 
 test-verify:
@@ -44,8 +61,11 @@ test-relayblind:
 test-ss58:
 	cd ss58 && go test -race -count=1 ./...
 
+# The root package (.) is macprovider-integration itself: the first line runs the
+# packages below it, the second line runs all tests of the root package.
 test-integration:
-	cd test/integration && go test -race -count=1 -timeout 10m ./...
+	cd test/integration && all=$$(go list ./...) && rest=$$(echo "$$all" | grep -v '/macprovider-integration$$') && go test -race -count=1 -timeout 10m $$rest
+	python3 scripts/ci/run_go_tests_parallel.py --dir test/integration --jobs 3 --chunk 27 --race --timeout 10m .
 
 vet: vet-coordinator vet-gateway vet-verify vet-relayblind vet-ss58 vet-integration vet-network-harness
 
