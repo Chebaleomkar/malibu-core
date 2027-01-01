@@ -195,7 +195,7 @@ var (
 var _ PassCardStore = (*billing.Store)(nil)
 
 type PassCardStore interface {
-	PlanRenewalAllowed(ctx context.Context, accountID, plan, subID string) error
+	PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error)
 	PassPlanConfig() config.PassPlanConfig
 	PassCheckoutPrecheck(ctx context.Context, accountID, tier, inviteCodeHash string, now time.Time) (billing.PassCheckoutCheck, error)
 	GetPassSubscriptionByAccount(ctx context.Context, accountID string, now time.Time) (billing.PassSubscriptionRow, bool, error)
@@ -490,8 +490,8 @@ func (s *Service) SetPassCancelAtPeriodEnd(ctx context.Context, subID string, ca
 		mu := v.(*sync.Mutex)
 		mu.Lock()
 		defer mu.Unlock()
-		err = ps.PlanRenewalAllowed(ctx, sub.AccountID, billing.RenewalLockPlanPass, subID)
-		if _, _, refused := billing.PlanRefusal(err); !refused {
+		stopped, err := ps.PlanStopped(ctx, sub.AccountID, billing.RenewalLockPlanPass, subID)
+		if err != nil || !stopped {
 			return err
 		}
 	}
@@ -751,6 +751,9 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 	if rejectReason != "" {
 		return s.rejectPassInvoice(ctx, ps, eventID, rejectReason, in, st, !inv.chargeReversed(), true)
 	}
+	if err := s.noteSubscriptionCard(ctx, in.AccountID, in.Card.Fingerprint); err != nil {
+		return unlimitedFail(err)
+	}
 	v, _ := s.passStopLocks.LoadOrStore(accountID, &sync.Mutex{})
 	mu := v.(*sync.Mutex)
 	mu.Lock()
@@ -760,8 +763,12 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 	)
 	func() {
 		defer mu.Unlock()
-		rErr := ps.PlanRenewalAllowed(ctx, accountID, billing.RenewalLockPlanPass, st.ID)
-		if _, _, refused := billing.PlanRefusal(rErr); refused {
+		stopped, rErr := ps.PlanStopped(ctx, accountID, billing.RenewalLockPlanPass, st.ID)
+		if rErr != nil {
+			mintErr = rErr
+			return
+		}
+		if stopped {
 			// Re-read Stripe under the account stop lock so a payment racing a stop
 			// that canceled the subscription before updating the ledger is refunded
 			// rather than granted and immediately wiped to canceled.
@@ -775,9 +782,6 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 			if !stripeSubscriptionLive(st.Status) && in.PeriodEndMs > 0 && st.canceledAtMs() > 0 && st.canceledAtMs() < in.PeriodEndMs {
 				in.SubEndedBeforePeriodEnd = true
 			}
-		} else if rErr != nil {
-			mintErr = rErr
-			return
 		}
 		granted, replay, mintErr = ps.CheckAndMintPassInvoice(ctx, in, now)
 	}()
