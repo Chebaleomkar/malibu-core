@@ -40,6 +40,7 @@ const (
 	routedPrefixAffinityMaxCap    = 4096
 	routedPrefixAffinityTTL       = 30 * time.Minute
 	defaultRoutedLegSaturationCap = 8
+	hedgedRejectionGrace          = 250 * time.Millisecond
 )
 
 var (
@@ -1660,6 +1661,23 @@ func (s *Server) tryHedgedStreamPair(
 		}
 	}
 
+	// A sibling still in flight may hold the more useful context_length_exceeded
+	// rejection, so a generic one waits for it briefly before canceling it.
+	awaitSibling := func(rejected *hedgedStreamOutcome, sibling <-chan *hedgedStreamOutcome) *hedgedStreamOutcome {
+		if _, _, code, _ := scrubRoutedUpstreamErrorWithBody(rejected.httpStatus, rejected.errBody); code == "context_length_exceeded" {
+			return nil
+		}
+		grace := time.NewTimer(hedgedRejectionGrace)
+		defer grace.Stop()
+		select {
+		case out := <-sibling:
+			return out
+		case <-grace.C:
+		case <-upCtx.Done():
+		}
+		return nil
+	}
+
 	var pOut, sOut *hedgedStreamOutcome
 	for pOut == nil || (secondaryLaunched && sOut == nil) {
 		select {
@@ -1678,6 +1696,9 @@ func (s *Server) tryHedgedStreamPair(
 				return res, cancelPrimary, nil, sOut
 			}
 			if res.httpStatus != 0 && !isRoutedFailoverStatus(res.httpStatus, true) {
+				if secondaryLaunched && sOut == nil {
+					sOut = awaitSibling(pOut, chSecondary)
+				}
 				cancelSecondary()
 				if secondaryLaunched && sOut == nil {
 					sOut = <-chSecondary
@@ -1706,6 +1727,9 @@ func (s *Server) tryHedgedStreamPair(
 				return res, cancelSecondary, pOut, nil
 			}
 			if res.httpStatus != 0 && !isRoutedFailoverStatus(res.httpStatus, true) {
+				if pOut == nil {
+					pOut = awaitSibling(sOut, chPrimary)
+				}
 				cancelPrimary()
 				if pOut == nil {
 					pOut = <-chPrimary
