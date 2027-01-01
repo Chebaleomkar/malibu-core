@@ -97,7 +97,7 @@ func TestNonStreamingCompletionCeilingIsTheText(t *testing.T) {
 				_, _ = w.Write(tc.body)
 			}))
 			defer upstream.Close()
-			reqLog, dbPath := openBuyerRequestLog(t)
+			reqLog, dbPath := openBuyerBillingLog(t)
 			defer reqLog.Close()
 			billingStore, err := billing.NewStore(reqLog.DB())
 			if err != nil {
@@ -186,7 +186,7 @@ func TestStreamingCompletionEstimateIsNotTheNonStreamCeiling(t *testing.T) {
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	}))
 	defer upstream.Close()
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	defer reqLog.Close()
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {
@@ -253,7 +253,7 @@ func TestStreamingToolCallJSONCompletionCeilingIsProviderText(t *testing.T) {
 				_, _ = w.Write(body)
 			}))
 			defer upstream.Close()
-			reqLog, dbPath := openBuyerRequestLog(t)
+			reqLog, dbPath := openBuyerBillingLog(t)
 			defer reqLog.Close()
 			billingStore, err := billing.NewStore(reqLog.DB())
 			if err != nil {

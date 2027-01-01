@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/rs/zerolog"
@@ -19,7 +19,7 @@ import (
 
 func openTestBillingStore(t *testing.T) *billing.Store {
 	t.Helper()
-	rl, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.db"))
+	rl, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatalf("open requestlog store: %v", err)
 	}
@@ -413,7 +413,7 @@ func TestPlansHandlerMeIncludesFreeAccessSummary(t *testing.T) {
 
 	// Graceful degradation: a free_access query failure omits free_access
 	// rather than failing the core /internal/plans/me response with 503.
-	degradeRL, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "degrade.db"))
+	degradeRL, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatalf("open degrade requestlog store: %v", err)
 	}

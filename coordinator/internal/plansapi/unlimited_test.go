@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/rs/zerolog"
@@ -204,7 +204,7 @@ func TestPlansSubscribeRejectsLiveCardSubscription(t *testing.T) {
 }
 
 func TestPlansCatalogDegradesWhenUnlimitedCountFails(t *testing.T) {
-	rl, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.db"))
+	rl, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatalf("open requestlog store: %v", err)
 	}

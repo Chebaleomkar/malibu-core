@@ -5,18 +5,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 )
 
 func newSellerLedgerTokenTestHandler(t *testing.T, creds auth.GatewayRouteCredentials) http.Handler {
 	t.Helper()
-	rs, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "sltok.db"))
+	rs, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

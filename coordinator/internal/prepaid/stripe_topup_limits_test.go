@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +20,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 )
 
@@ -797,7 +797,7 @@ func TestStripeCheckoutEndsASessionItCannotRecord(t *testing.T) {
 // withTestDB gives svc a billing store whose database the test can reach.
 func withTestDB(t *testing.T, svc *Service) (*billing.Store, *sql.DB) {
 	t.Helper()
-	rl, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.sqlite"))
+	rl, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -110,7 +110,7 @@ func seedBYOMArtifactSettlementState(t *testing.T, store providerws.ModelAdmissi
 
 func artifactSettlementServer(t *testing.T, provider pool.Provider, registry *pool.Registry, store providerws.ModelAdmissionStore) (*buyer.Server, string) {
 	t.Helper()
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {

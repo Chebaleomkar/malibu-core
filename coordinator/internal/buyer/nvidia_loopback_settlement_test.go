@@ -195,7 +195,7 @@ func newWSNVIDIAFixture(t *testing.T, profiles map[string]onboarding.VerifiedHar
 		t.Fatalf("artifactidentity.New: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {

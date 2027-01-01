@@ -267,7 +267,7 @@ func newExternalRuntimeHarness(t *testing.T, fx externalRuntimeFixture) *externa
 		registry.Register(&native, nil)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {

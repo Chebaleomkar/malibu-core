@@ -36,7 +36,7 @@ func TestPreBYOMProviderStaysListedAndRoutableWithModelAdmissionStoreWired(t *te
 		t.Fatalf("tier2.Configure: %v", err)
 	}
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {

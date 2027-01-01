@@ -5,18 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 )
 
 func newMergedRoutedOnlyService(t *testing.T, routed config.RoutedRateCard) (*Service, *billing.Store, time.Time) {
 	t.Helper()
-	reqStore, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "plans-unlimited-routed.db"))
+	reqStore, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatalf("requestlog.OpenStore: %v", err)
 	}

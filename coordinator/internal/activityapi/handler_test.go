@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/rs/zerolog"
 )
@@ -28,7 +28,7 @@ var testNow = time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 
 func newTestHandler(t *testing.T) (*Handler, *sql.DB) {
 	t.Helper()
-	store, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "coordinator.db"))
+	store, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,7 +6,6 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/rs/zerolog"
 )
@@ -355,7 +355,7 @@ func TestActivityCursorRejectsSpentWalk(t *testing.T) {
 
 func emptyHandler(t *testing.T) (*Handler, *sql.DB) {
 	t.Helper()
-	store, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "coordinator.db"))
+	store, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

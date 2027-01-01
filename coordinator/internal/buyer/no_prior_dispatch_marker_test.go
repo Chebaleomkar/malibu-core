@@ -47,7 +47,7 @@ func TestNoPriorDispatchMarkerReflectsRealDispatch(t *testing.T) {
 		}))
 		defer failing.Close()
 
-		reqLog, dbPath := openBuyerRequestLog(t)
+		reqLog, dbPath := openBuyerBillingLog(t)
 		defer reqLog.Close()
 		billingStore, err := billing.NewStore(reqLog.DB())
 		if err != nil {
@@ -94,7 +94,7 @@ func TestNoPriorDispatchMarkerReflectsRealDispatch(t *testing.T) {
 	})
 
 	t.Run("pre_dispatch_no_provider_is_marked", func(t *testing.T) {
-		reqLog, _ := openBuyerRequestLog(t)
+		reqLog, _ := openBuyerBillingLog(t)
 		defer reqLog.Close()
 		billingStore, err := billing.NewStore(reqLog.DB())
 		if err != nil {

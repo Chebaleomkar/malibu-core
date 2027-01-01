@@ -7,19 +7,19 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 )
 
 func newTestService(t *testing.T, rateCard map[string]config.RateCardEntry) (*Service, *billing.Store) {
 	t.Helper()
-	reqStore, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "routed-svc.db"))
+	reqStore, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatalf("requestlog.OpenStore: %v", err)
 	}

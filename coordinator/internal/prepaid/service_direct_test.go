@@ -10,12 +10,12 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/payout"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
@@ -98,7 +98,7 @@ func signWalletDepositIntentTest(t *testing.T, key *secp256k1.PrivateKey, accoun
 }
 
 func TestDirectBaseUSDCDepositIntentAndTx(t *testing.T) {
-	rlStore, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "req.db"))
+	rlStore, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +293,7 @@ func testDirectUSDCReceipt(block uint64, from string, amount int64) *payout.Rece
 }
 
 func TestDirectReconcilerWatermarkAndWalletPriority(t *testing.T) {
-	rl, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "req.db"))
+	rl, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

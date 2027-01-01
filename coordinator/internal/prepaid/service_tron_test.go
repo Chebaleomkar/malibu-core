@@ -9,7 +9,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/rs/zerolog"
 )
@@ -155,7 +155,7 @@ func openTestBillingStore(t *testing.T) *billing.Store {
 
 func openTestBillingStoreDB(t *testing.T) (*billing.Store, *sql.DB) {
 	t.Helper()
-	rl, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.sqlite"))
+	rl, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatalf("requestlog.Open: %v", err)
 	}

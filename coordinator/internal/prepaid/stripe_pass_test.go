@@ -7,13 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/rs/zerolog"
@@ -21,7 +21,7 @@ import (
 
 func TestPassStripeCardDetailsCheckoutRadarAndRevoke(t *testing.T) {
 	ctx := context.Background()
-	reqStore, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.sqlite"))
+	reqStore, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatalf("open requestlog: %v", err)
 	}
@@ -265,7 +265,7 @@ func TestPassCheckoutRateLimiter(t *testing.T) {
 func TestPassWebhookReplayAndEmptyCheckoutIdemKey(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1767000000, 0).UTC()
-	reqStore, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.sqlite"))
+	reqStore, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +402,7 @@ func TestPassWebhookReplayAndEmptyCheckoutIdemKey(t *testing.T) {
 func TestPassLinkWalletAndCheckoutPMC(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1767000000, 0).UTC()
-	reqStore, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.sqlite"))
+	reqStore, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

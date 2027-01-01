@@ -9,13 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
@@ -981,7 +981,7 @@ func TestAC28_NoExplorerWrites(t *testing.T) {
 
 func newTestExplorer(t *testing.T, mutate func(*config.Config)) (*Handler, *sql.DB) {
 	t.Helper()
-	dbPath := filepath.Join(t.TempDir(), "coordinator.db")
+	dbPath := billingtest.MigratedPath(t)
 	tokenStore, err := auth.OpenStore(dbPath)
 	if err != nil {
 		t.Fatalf("auth.OpenStore: %v", err)

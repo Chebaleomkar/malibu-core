@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/payout"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
@@ -236,7 +236,7 @@ func TestHandler_PayoutWalletBindKeepsBoundWallet(t *testing.T) {
 // payout wallet row with a blank address blocks neither the challenge nor the
 // bind.
 func TestHandler_PayoutWalletBlankStoredAddressCountsAsUnbound(t *testing.T) {
-	rl, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.db"))
+	rl, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatalf("open requestlog store: %v", err)
 	}

@@ -38,7 +38,7 @@ const (
 func TestJourneyTrustedPoolLayer2MVPCandidate(t *testing.T) {
 	configureRouteSnapshotCatalog(t, "trusted-pool-layer2-journey-catalog")
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {

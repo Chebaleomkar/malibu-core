@@ -38,7 +38,7 @@ func TestStructuredOutputProviderDetailErrorsPassThroughWithoutRetry(t *testing.
 			}))
 			defer fallbackUpstream.Close()
 
-			reqLog, dbPath := openBuyerRequestLog(t)
+			reqLog, dbPath := openBuyerBillingLog(t)
 			defer reqLog.Close()
 			billingStore, err := billing.NewStore(reqLog.DB())
 			if err != nil {
@@ -109,7 +109,7 @@ func TestStructuredOutputProviderDetailErrorsPassThroughWithoutRetryWS(t *testin
 		t.Run(code, func(t *testing.T) {
 			var failingCalls int
 			var fallbackCalls int
-			reqLog, dbPath := openBuyerRequestLog(t)
+			reqLog, dbPath := openBuyerBillingLog(t)
 			defer reqLog.Close()
 			billingStore, err := billing.NewStore(reqLog.DB())
 			if err != nil {

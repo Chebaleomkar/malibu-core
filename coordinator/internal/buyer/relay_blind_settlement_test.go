@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
@@ -72,7 +73,7 @@ func newRelayBlindSettlementFixture(t *testing.T, now time.Time, mode, profile s
 	if err := authority.AcceptProviderKeys(context.Background(), "provider-a", "session-a", []relayblind.KeyRecord{record}, now); err != nil {
 		t.Fatal(err)
 	}
-	reqLog, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "coordinator.db"))
+	reqLog, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

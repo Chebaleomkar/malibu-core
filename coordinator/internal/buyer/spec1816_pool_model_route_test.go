@@ -208,7 +208,7 @@ func newPoolModelHarness(t *testing.T, fx poolModelFixture) *poolModelHarness {
 	provider.ModelAdmissionValidatedReleaseGeneration = 1
 	registry.Register(&provider, nil)
 
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	billingStore, err := billing.NewStore(reqLog.DB())
 	if err != nil {

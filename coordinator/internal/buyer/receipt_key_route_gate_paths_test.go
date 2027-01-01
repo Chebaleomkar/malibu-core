@@ -1,11 +1,11 @@
 package buyer
 
 import (
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
@@ -42,7 +42,7 @@ func withModelACatalogMaterial(t *testing.T) {
 // than falling back to the default.
 func enforceReceiptServer(t *testing.T) (*Server, *pool.Registry) {
 	t.Helper()
-	reqLog, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.db"))
+	reqLog, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatalf("requestlog.OpenStore: %v", err)
 	}

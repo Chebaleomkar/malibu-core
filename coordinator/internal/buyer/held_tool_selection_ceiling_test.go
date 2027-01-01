@@ -39,7 +39,7 @@ func heldSelectionBilledCompletion(t *testing.T, toolChoice, reasoning string, c
 	if err := tier2.Configure(config.Tier2Config{ObserveEnabled: true, CatalogPath: writeRouteSnapshotCatalog(t, raw), CatalogPublicKey: pubkey, RequireHashVerified: true}, zerolog.Nop()); err != nil {
 		t.Fatal(err)
 	}
-	reqLog, dbPath := openBuyerRequestLog(t)
+	reqLog, dbPath := openBuyerBillingLog(t)
 	t.Cleanup(func() { _ = reqLog.Close() })
 	store, err := billing.NewStore(reqLog.DB())
 	if err != nil {

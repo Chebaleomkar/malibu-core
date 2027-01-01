@@ -11,13 +11,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/augstar/macprovider-coordinator/internal/webhook"
 	"github.com/rs/zerolog"
@@ -45,7 +45,7 @@ type alertHarness struct {
 
 func newAlertHarness(t *testing.T) *alertHarness {
 	t.Helper()
-	requests, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "alerts.db"))
+	requests, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -9,13 +9,13 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/billing/billingtest"
 	"github.com/augstar/macprovider-coordinator/internal/payout"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/rs/zerolog"
@@ -127,7 +127,7 @@ func makeERC20USDCTransferReceipt(block uint64, transfers ...struct {
 
 func newTestBaseHDService(t *testing.T, withPayTo bool) (*Service, *billing.Store, *fakeBaseHDChain, *fakeBaseHDChain) {
 	t.Helper()
-	rlStore, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "req.db"))
+	rlStore, err := requestlog.OpenStore(billingtest.MigratedPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}
