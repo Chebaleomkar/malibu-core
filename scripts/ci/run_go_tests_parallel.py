@@ -25,7 +25,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # test2json mode marks each result with \x16, also after output with no newline.
-RESULT = re.compile(r"\x16--- (PASS|FAIL|SKIP): (\S+) \(([\d.]+)s\)")
+# Top-level tests only: a subtest is named Parent/Sub.
+RESULT = re.compile(r"\x16--- (PASS|FAIL|SKIP): ([^\s/]+) \(([\d.]+)s\)")
 
 
 def run_chunk(binary: Path, cwd: Path, index: int, names: list[str], timeout: str) -> tuple[int, str]:
@@ -64,6 +65,7 @@ def main() -> int:
         built = time.monotonic() - started
 
         count = -(-len(listed) // args.chunk)
+        # Many more chunks than workers: a free worker takes the next one, so slow tests spread out.
         chunks = [listed[i::count] for i in range(count)]
         seen: collections.Counter[str] = collections.Counter()
         slowest: list[tuple[float, str]] = []
